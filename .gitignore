@@ -41,3 +41,6 @@ yarn-error.log*
 next-env.d.ts
 
 .vercel
+
+/csci-3342-web-development-fall-2026-final-project-group-28/
+/scripts/run-local-inventory-sync.ps1.before-demo
