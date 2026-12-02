@@ -3,7 +3,7 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import {
   getProductionEbayAccessToken,
 } from "@/lib/ebay/getProductionAccessToken";
-import { getProductionEbayLocations } from "@/lib/ebay/productionLocations";
+import { getEbaySellerSetupData } from "@/lib/ebay/sellerSetup";
 
 const EBAY_API_BASE =
   "https://api.ebay.com";
@@ -13,6 +13,37 @@ const MARKETPLACE_ID =
 
 const ENVIRONMENT =
   "PRODUCTION";
+
+type EbayApiError = {
+  longMessage?: string;
+  message?: string;
+};
+
+type EbayApiData = {
+  errors?: EbayApiError[];
+  message?: string;
+  offerId?: string;
+  listingId?: string;
+  [key: string]: unknown;
+};
+
+type EbayConditionDescriptor =
+  | { name: string; additionalInfo: string }
+  | { name: string; values: string[] };
+
+type EbayInventoryItemBody = {
+  availability: {
+    shipToLocationAvailability: { quantity: number };
+  };
+  condition: string;
+  conditionDescriptors?: EbayConditionDescriptor[];
+  product: {
+    title: string;
+    description: string;
+    aspects?: Record<string, string[]>;
+    imageUrls: string[];
+  };
+};
 
 /*
  * The three eBay trading-card categories that use
@@ -91,7 +122,7 @@ function getInventoryCondition(
  */
 async function readEbayResponse(
   response: Response
-) {
+): Promise<EbayApiData> {
   const text =
     await response.text();
 
@@ -100,7 +131,11 @@ async function readEbayResponse(
   }
 
   try {
-    return JSON.parse(text);
+    const data: unknown = JSON.parse(text);
+    if (data && typeof data === "object" && !Array.isArray(data)) {
+      return data as EbayApiData;
+    }
+    return { raw: text };
   } catch {
     return {
       raw: text,
@@ -112,7 +147,7 @@ async function readEbayResponse(
  * Return eBay's best error message.
  */
 function getEbayErrorMessage(
-  data: any,
+  data: EbayApiData,
   fallback: string
 ) {
   return (
@@ -809,8 +844,7 @@ export async function POST(
      * Convert frontend descriptor selections into
      * Inventory API conditionDescriptors.
      */
-    const ebayConditionDescriptors:
-      any[] =
+    const ebayConditionDescriptors: EbayConditionDescriptor[] =
       [];
 
     for (
@@ -861,17 +895,26 @@ export async function POST(
 
     const accessToken =
       await getProductionEbayAccessToken(user.id);
-    const ebayLocations =
-      await getProductionEbayLocations(accessToken);
+    const availableSellerSetup = await getEbaySellerSetupData(user.id, "PRODUCTION", accessToken);
+    const ebayLocations = availableSellerSetup.locations;
     const requestedLocationKey =
       typeof body.merchantLocationKey === "string"
         ? body.merchantLocationKey
         : undefined;
+    const sellerSetup = user.user_metadata?.ebay_seller_setup as
+      | Partial<Record<"PRODUCTION", {
+          merchantLocationKey?: string;
+          payment?: string;
+          fulfillment?: string;
+          return?: string;
+        }>>
+      | undefined;
+    const savedDefaults = sellerSetup?.PRODUCTION;
     const selectedLocation = requestedLocationKey
       ? ebayLocations.find(
           (location) => location.merchantLocationKey === requestedLocationKey
         )
-      : ebayLocations[0];
+      : ebayLocations.find((location) => location.merchantLocationKey === savedDefaults?.merchantLocationKey);
 
     if (!selectedLocation) {
       console.warn("No enabled eBay Production inventory location selected:", {
@@ -898,191 +941,31 @@ export async function POST(
      * =================================================
      */
 
-    const {
-      data: policies,
-      error: policyError,
-    } = await admin
-      .from(
-        "business_policies"
-      )
-      .select(`
-        id,
-        policy_type
-      `)
-      .eq(
-        "user_id",
-        user.id
-      )
-      .eq(
-        "is_default",
-        true
-      )
-      .in(
-        "policy_type",
-        [
-          "PAYMENT",
-          "FULFILLMENT",
-          "RETURN",
-        ]
-      );
-
-    if (
-      policyError ||
-      !policies
-    ) {
-      return Response.json(
-        {
-          error:
-            "ListNexus could not load the default business policies.",
-        },
-        {
-          status: 500,
-        }
-      );
+    const requestedPolicies = body.policies && typeof body.policies === "object"
+      ? body.policies as { payment?: unknown; fulfillment?: unknown; return?: unknown }
+      : {};
+    const selectedPolicies = {
+      payment: typeof requestedPolicies.payment === "string" ? requestedPolicies.payment : savedDefaults?.payment,
+      fulfillment: typeof requestedPolicies.fulfillment === "string" ? requestedPolicies.fulfillment : savedDefaults?.fulfillment,
+      return: typeof requestedPolicies.return === "string" ? requestedPolicies.return : savedDefaults?.return,
+    };
+    if (!selectedPolicies.payment || !selectedPolicies.fulfillment || !selectedPolicies.return) {
+      return Response.json({
+        error: "Select a payment, shipping/fulfillment, and return policy in Settings > eBay Seller Setup before publishing.",
+        code: "EBAY_POLICIES_REQUIRED",
+      }, { status: 400 });
     }
 
-    const policyByType =
-      new Map<
-        string,
-        any
-      >();
-
-    for (
-      const policy of
-      policies
-    ) {
-      policyByType.set(
-        policy.policy_type,
-        policy
-      );
-    }
-
-    const paymentPolicy =
-      policyByType.get(
-        "PAYMENT"
-      );
-
-    const fulfillmentPolicy =
-      policyByType.get(
-        "FULFILLMENT"
-      );
-
-    const returnPolicy =
-      policyByType.get(
-        "RETURN"
-      );
-
-    if (
-      !paymentPolicy ||
-      !fulfillmentPolicy ||
-      !returnPolicy
-    ) {
-      return Response.json(
-        {
-          error:
-            "Payment, fulfillment, and return policies are all required before publishing.",
-        },
-        {
-          status: 400,
-        }
-      );
-    }
-
-    const policyIds = [
-      paymentPolicy.id,
-      fulfillmentPolicy.id,
-      returnPolicy.id,
-    ];
-
-    const {
-      data: policyMappings,
-      error:
-      policyMappingError,
-    } = await admin
-      .from(
-        "marketplace_policy_mappings"
-      )
-      .select(`
-        business_policy_id,
-        external_policy_id,
-        sync_status
-      `)
-      .in(
-        "business_policy_id",
-        policyIds
-      )
-      .eq(
-        "marketplace",
-        "EBAY"
-      )
-      .eq(
-        "environment",
-        ENVIRONMENT
-      );
-
-    if (
-      policyMappingError ||
-      !policyMappings
-    ) {
-      return Response.json(
-        {
-          error:
-            "ListNexus could not load the eBay policy mappings.",
-        },
-        {
-          status: 500,
-        }
-      );
-    }
-
-    const mappingByPolicy =
-      new Map<
-        string,
-        any
-      >();
-
-    for (
-      const mapping of
-      policyMappings
-    ) {
-      mappingByPolicy.set(
-        mapping.business_policy_id,
-        mapping
-      );
-    }
-
-    const paymentMapping =
-      mappingByPolicy.get(
-        paymentPolicy.id
-      );
-
-    const fulfillmentMapping =
-      mappingByPolicy.get(
-        fulfillmentPolicy.id
-      );
-
-    const returnMapping =
-      mappingByPolicy.get(
-        returnPolicy.id
-      );
-
-    if (
-      !paymentMapping
-        ?.external_policy_id ||
-      !fulfillmentMapping
-        ?.external_policy_id ||
-      !returnMapping
-        ?.external_policy_id
-    ) {
-      return Response.json(
-        {
-          error:
-            "One or more ListNexus business policies have not been synced to eBay Production.",
-        },
-        {
-          status: 400,
-        }
-      );
+    const policyByType = {
+      PAYMENT: availableSellerSetup.policies.payment.find((policy) => policy.id === selectedPolicies.payment),
+      FULFILLMENT: availableSellerSetup.policies.fulfillment.find((policy) => policy.id === selectedPolicies.fulfillment),
+      RETURN: availableSellerSetup.policies.return.find((policy) => policy.id === selectedPolicies.return),
+    };
+    if (!policyByType.PAYMENT || !policyByType.FULFILLMENT || !policyByType.RETURN) {
+      return Response.json({
+        error: "One or more selected eBay policies are unavailable for this Production seller account. Refresh Seller Setup and choose valid policies.",
+        code: "EBAY_POLICY_INVALID",
+      }, { status: 409 });
     }
 
     /*
@@ -1278,8 +1161,7 @@ export async function POST(
      * item with the seller-approved ListNexus data.
      */
 
-    const inventoryItemBody:
-      any =
+    const inventoryItemBody: EbayInventoryItemBody =
     {
       availability: {
         shipToLocationAvailability:
@@ -1378,17 +1260,9 @@ export async function POST(
         false,
 
       listingPolicies: {
-        paymentPolicyId:
-          paymentMapping
-            .external_policy_id,
-
-        fulfillmentPolicyId:
-          fulfillmentMapping
-            .external_policy_id,
-
-        returnPolicyId:
-          returnMapping
-            .external_policy_id,
+        paymentPolicyId: policyByType.PAYMENT.id,
+        fulfillmentPolicyId: policyByType.FULFILLMENT.id,
+        returnPolicyId: policyByType.RETURN.id,
       },
 
       pricingSummary: {
@@ -1514,7 +1388,7 @@ export async function POST(
      * If publish fails, ListNexus can safely retry
      * using the same offer.
      */
-    await admin
+    const { error: offerSaveError } = await admin
       .from(
         "marketplace_listings"
       )
@@ -1535,6 +1409,13 @@ export async function POST(
         "id",
         marketplaceListingId
       );
+
+    if (offerSaveError) {
+      console.error("Could not save the eBay offer ID before publishing:", offerSaveError);
+      throw new Error(
+        "The eBay offer was created, but ListNexus could not save its ID. Publishing was stopped to avoid creating an untracked listing."
+      );
+    }
 
     /*
      * =================================================

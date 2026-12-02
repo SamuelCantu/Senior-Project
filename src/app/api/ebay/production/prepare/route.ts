@@ -10,6 +10,47 @@ const EBAY_API_BASE =
 const MARKETPLACE_ID =
   "EBAY_US";
 
+type EbayError = { longMessage?: string; message?: string };
+type EbayCategory = { categoryId?: string; categoryName?: string };
+type EbayCategorySuggestion = { category?: EbayCategory };
+type EbayAspectValue = { localizedValue?: string };
+type EbayAspect = {
+  localizedAspectName?: string;
+  aspectConstraint?: { aspectRequired?: boolean; aspectMode?: string | string[] };
+  aspectValues?: EbayAspectValue[];
+};
+type EbayConditionDescriptorValue = {
+  valueId?: string;
+  conditionDescriptorValueId?: string;
+  valueName?: string;
+  conditionDescriptorValueName?: string;
+};
+type EbayConditionDescriptor = {
+  conditionDescriptorId?: string;
+  conditionDescriptorName?: string;
+  conditionDescriptorConstraint?: { usage?: string; mode?: string | string[] };
+  conditionDescriptorValues?: EbayConditionDescriptorValue[];
+};
+type EbayItemCondition = {
+  conditionId?: string | number;
+  conditionDescription?: string;
+  conditionHelpText?: string;
+  conditionDescriptors?: EbayConditionDescriptor[];
+};
+type EbayItemConditionPolicy = {
+  categoryId?: string | number;
+  itemConditions?: EbayItemCondition[];
+};
+type EbayResponse = {
+  errors?: EbayError[];
+  message?: string;
+  raw?: string;
+  categoryTreeId?: string;
+  categorySuggestions?: EbayCategorySuggestion[];
+  aspects?: EbayAspect[];
+  itemConditionPolicies?: EbayItemConditionPolicy[];
+};
+
 /*
  * eBay collectible-card categories where new listings
  * must use Graded or Ungraded condition grading.
@@ -89,14 +130,11 @@ async function getEbayJson(
   const responseText =
     await response.text();
 
-  let data: any = {};
+  let data: EbayResponse = {};
 
   if (responseText) {
     try {
-      data =
-        JSON.parse(
-          responseText
-        );
+      data = JSON.parse(responseText) as EbayResponse;
     } catch {
       data = {
         raw:
@@ -422,7 +460,7 @@ export async function POST(
         .slice(0, 5)
         .map(
           (
-            suggestion: any
+            suggestion: EbayCategorySuggestion
           ) => ({
             categoryId:
               String(
@@ -440,7 +478,7 @@ export async function POST(
           })
         )
         .filter(
-          (category: any) =>
+          (category: { categoryId: string; categoryName: string }) =>
             category.categoryId &&
             category.categoryName
         );
@@ -460,7 +498,7 @@ export async function POST(
     ) {
       const requested =
         categoryAlternatives.find(
-          (category: any) =>
+          (category: { categoryId: string; categoryName: string }) =>
             category.categoryId ===
             requestedCategoryId
         );
@@ -522,14 +560,14 @@ export async function POST(
     const requiredAspects =
       aspects
         .filter(
-          (aspect: any) =>
+          (aspect: EbayAspect) =>
             aspect
               ?.aspectConstraint
               ?.aspectRequired ===
             true
         )
         .map(
-          (aspect: any) => ({
+          (aspect: EbayAspect) => ({
             name:
               aspect
                 .localizedAspectName,
@@ -548,7 +586,7 @@ export async function POST(
               )
                 .map(
                   (
-                    value: any
+                    value: EbayAspectValue
                   ) =>
                     value
                       ?.localizedValue
@@ -590,7 +628,7 @@ export async function POST(
 
     const conditionPolicy =
       conditionPolicies.find(
-        (policy: any) =>
+        (policy: EbayItemConditionPolicy) =>
           String(
             policy.categoryId
           ) ===
@@ -629,7 +667,7 @@ export async function POST(
     ) {
       rawConditions =
         rawConditions.filter(
-          (condition: any) => {
+          (condition: EbayItemCondition) => {
             const id =
               String(
                 condition
@@ -646,7 +684,7 @@ export async function POST(
 
     const conditionOptions =
       rawConditions.map(
-        (condition: any) => {
+        (condition: EbayItemCondition) => {
           const conditionId =
             String(
               condition
@@ -661,7 +699,7 @@ export async function POST(
               []
             ).map(
               (
-                descriptor: any
+                descriptor: EbayConditionDescriptor
               ) => ({
                 descriptorId:
                   String(
@@ -695,7 +733,7 @@ export async function POST(
                   )
                     .map(
                       (
-                        value: any
+                        value: EbayConditionDescriptorValue
                       ) => ({
                         valueId:
                           String(
@@ -716,7 +754,7 @@ export async function POST(
                     )
                     .filter(
                       (
-                        value: any
+                        value: { valueId: string; valueName: string }
                       ) =>
                         value.valueId &&
                         value.valueName

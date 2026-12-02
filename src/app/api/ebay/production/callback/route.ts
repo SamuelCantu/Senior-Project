@@ -401,7 +401,7 @@ export async function GET(
      */
 
     return settingsRedirect("connected");
-  } catch (error) {
+  } catch {
     console.error("eBay Production callback failed.");
 
     return settingsRedirect("connection-failed");

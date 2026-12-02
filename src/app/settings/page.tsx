@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import AuthNav from "@/components/AuthNav";
@@ -31,18 +31,77 @@ function isEbayOAuthResult(value: unknown): value is EbayOAuthResult {
 
 const EBAY_POPUP_MESSAGE_TYPE = "listnexus:ebay-production-oauth-complete";
 
+type ListingVerificationResult = {
+  productId: string;
+  title: string;
+  sku: string | null;
+  mappingId: string;
+  listingId: string | null;
+  offerId: string | null;
+  storedStatus: string;
+  result: "confirmed-active" | "ended-inactive" | "unable-to-verify";
+  ebayStatus: string | null;
+  message: string;
+};
+
+type SellerEnvironment = "PRODUCTION" | "SANDBOX";
+type SellerPolicyKind = "payment" | "fulfillment" | "return";
+type SellerPolicy = { id: string; name: string };
+type SellerLocation = { merchantLocationKey: string; name: string };
+type SellerSetupSelection = Partial<Record<SellerPolicyKind | "merchantLocationKey", string>>;
+type SellerSetupResponse = {
+  environment: SellerEnvironment;
+  marketplaceId: string;
+  connected: boolean;
+  locations: SellerLocation[];
+  policies: Record<SellerPolicyKind, SellerPolicy[]>;
+  selected: SellerSetupSelection;
+};
+
 export default function SettingsPage() {
   const router = useRouter();
 
-  const [displayName, setDisplayName] = useState("");
   const [nameInput, setNameInput] = useState("");
   const [email, setEmail] = useState("");
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [message, setMessage] = useState("");
-  const [darkMode, setDarkMode] = useState(false);
+  const darkMode = useSyncExternalStore(
+    (callback) => {
+      window.addEventListener("listnexus-theme-change", callback);
+      return () => window.removeEventListener("listnexus-theme-change", callback);
+    },
+    () => localStorage.getItem("theme") === "dark",
+    () => false
+  );
   const [ebayConnected, setEbayConnected] = useState<boolean | null>(null);
   const [ebayStatusError, setEbayStatusError] = useState("");
-  const [ebayResult, setEbayResult] = useState("");
+  const [ebayResultOverride, setEbayResult] = useState<string | null>(null);
+  const ebayResultFromUrl = useSyncExternalStore(
+    (callback) => {
+      window.addEventListener("popstate", callback);
+      return () => window.removeEventListener("popstate", callback);
+    },
+    () => new URLSearchParams(window.location.search).get("ebay"),
+    () => null
+  );
+  const ebayResult = ebayResultOverride ?? (
+    isEbayOAuthResult(ebayResultFromUrl)
+      ? EBAY_OAUTH_MESSAGES[ebayResultFromUrl]
+      : ""
+  );
+  const [verifyingListings, setVerifyingListings] = useState(false);
+  const [listingVerificationError, setListingVerificationError] = useState("");
+  const [listingVerificationResults, setListingVerificationResults] = useState<ListingVerificationResult[]>([]);
+  const [tokenRefreshNotice, setTokenRefreshNotice] = useState(false);
+  const [noProductionMappings, setNoProductionMappings] = useState(false);
+  const [sellerEnvironment, setSellerEnvironment] = useState<SellerEnvironment>("PRODUCTION");
+  const [sellerSetupResponse, setSellerSetupResponse] = useState<SellerSetupResponse | null>(null);
+  const sellerSetup = ebayConnected ? sellerSetupResponse : null;
+  const [sellerSelection, setSellerSelection] = useState<SellerSetupSelection>({});
+  const [sellerSetupLoading, setSellerSetupLoading] = useState(false);
+  const [sellerSetupSaving, setSellerSetupSaving] = useState(false);
+  const [sellerSetupError, setSellerSetupError] = useState("");
+  const [sellerSetupMessage, setSellerSetupMessage] = useState("");
 
   const refreshEbayStatus = useCallback(async () => {
     try {
@@ -63,6 +122,56 @@ export default function SettingsPage() {
     }
   }, []);
 
+  const loadSellerSetup = useCallback(async (environment: SellerEnvironment) => {
+    setSellerSetupLoading(true);
+    setSellerSetupError("");
+    setSellerSetupMessage("");
+    try {
+      const response = await fetch(`/api/ebay/seller-setup?environment=${environment}`, { cache: "no-store" });
+      const payload = await response.json() as SellerSetupResponse & { error?: string };
+      if (!response.ok) throw new Error(payload.error || "Could not load eBay seller setup.");
+      setSellerSetupResponse(payload);
+      setSellerSelection(payload.selected ?? {});
+    } catch (error) {
+      setSellerSetupResponse(null);
+      setSellerSetupError(error instanceof Error ? error.message : "Could not load eBay seller setup.");
+    } finally {
+      setSellerSetupLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (ebayConnected) void Promise.resolve().then(() => loadSellerSetup(sellerEnvironment));
+  }, [ebayConnected, sellerEnvironment, loadSellerSetup]);
+
+  async function handleSaveSellerSetup() {
+    setSellerSetupSaving(true);
+    setSellerSetupError("");
+    setSellerSetupMessage("");
+    try {
+      const response = await fetch("/api/ebay/seller-setup", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ environment: sellerEnvironment, selected: sellerSelection }),
+      });
+      const payload = await response.json() as { error?: string };
+      if (!response.ok) throw new Error(payload.error || "Could not save eBay seller defaults.");
+      setSellerSetupMessage("Seller defaults saved for this eBay environment.");
+      await loadSellerSetup(sellerEnvironment);
+    } catch (error) {
+      setSellerSetupError(error instanceof Error ? error.message : "Could not save eBay seller defaults.");
+    } finally {
+      setSellerSetupSaving(false);
+    }
+  }
+
+  const sellerChecklist = [
+    { key: "merchantLocationKey", label: "Enabled ship-from inventory location" },
+    { key: "fulfillment", label: "Shipping / fulfillment policy" },
+    { key: "payment", label: "Payment policy" },
+    { key: "return", label: "Return policy" },
+  ];
+
   useEffect(() => {
     const supabase = createClient();
 
@@ -81,7 +190,6 @@ export default function SettingsPage() {
         user.user_metadata?.full_name ??
         "";
 
-      setDisplayName(savedName);
       setNameInput(savedName);
       setEmail(user.email ?? "");
       setCheckingAuth(false);
@@ -91,9 +199,8 @@ export default function SettingsPage() {
   }, [router]);
 
   useEffect(() => {
-    const result = new URLSearchParams(window.location.search).get("ebay");
-    if (isEbayOAuthResult(result)) setEbayResult(EBAY_OAUTH_MESSAGES[result]);
-    void refreshEbayStatus();
+    const timer = window.setTimeout(() => void refreshEbayStatus(), 0);
+    return () => window.clearTimeout(timer);
   }, [refreshEbayStatus]);
 
   useEffect(() => {
@@ -113,6 +220,38 @@ export default function SettingsPage() {
     window.close();
   }, []);
 
+  async function handleVerifyProductionListings() {
+    setVerifyingListings(true);
+    setListingVerificationError("");
+    setListingVerificationResults([]);
+    setTokenRefreshNotice(false);
+    setNoProductionMappings(false);
+    try {
+      const response = await fetch("/api/ebay/production/verify-listings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        cache: "no-store",
+      });
+      const payload = await response.json() as {
+        error?: string;
+        results?: ListingVerificationResult[];
+        tokenRefreshed?: boolean;
+        noMappings?: boolean;
+      };
+      if (!response.ok) {
+        setListingVerificationError(payload.error ?? "Could not verify eBay Production listings.");
+        return;
+      }
+      setListingVerificationResults(payload.results ?? []);
+      setTokenRefreshNotice(Boolean(payload.tokenRefreshed));
+      setNoProductionMappings(Boolean(payload.noMappings));
+    } catch {
+      setListingVerificationError("Could not reach ListNexus to verify eBay Production listings. Please try again.");
+    } finally {
+      setVerifyingListings(false);
+    }
+  }
+
   function handleEbayConnection() {
     setEbayResult("");
     const popup = window.open(
@@ -122,7 +261,8 @@ export default function SettingsPage() {
     );
 
     if (!popup) {
-      window.location.assign("/api/ebay/production/auth");
+      const authWindow = window.open("/api/ebay/production/auth", "_self");
+      if (!authWindow) setEbayResult("Could not open eBay authentication.");
       return;
     }
 
@@ -168,18 +308,6 @@ export default function SettingsPage() {
     popup.location.href = "/api/ebay/production/auth?popup=1";
   }
 
-  useEffect(() => {
-    const savedTheme = localStorage.getItem("theme");
-
-    if (savedTheme === "dark") {
-      setDarkMode(true);
-      document.documentElement.classList.add("dark");
-    } else {
-      setDarkMode(false);
-      document.documentElement.classList.remove("dark");
-    }
-  }, []);
-
   async function handleSaveName() {
     const trimmedName = nameInput.trim();
 
@@ -201,13 +329,10 @@ export default function SettingsPage() {
       return;
     }
 
-    setDisplayName(trimmedName);
     setMessage("Display name updated.");
   }
 
   function handleDarkMode(enabled: boolean) {
-    setDarkMode(enabled);
-
     if (enabled) {
       document.documentElement.classList.add("dark");
       localStorage.setItem("theme", "dark");
@@ -215,6 +340,7 @@ export default function SettingsPage() {
       document.documentElement.classList.remove("dark");
       localStorage.setItem("theme", "light");
     }
+    window.dispatchEvent(new Event("listnexus-theme-change"));
   }
 
   if (checkingAuth) {
@@ -340,6 +466,183 @@ export default function SettingsPage() {
               >
                 {ebayConnected ? "Reconnect eBay" : "Connect eBay"}
               </button>
+            </div>
+
+            {ebayConnected && (
+              <div className="rounded-lg border p-4 dark:border-gray-700">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <p className="font-semibold">Production listing verification</p>
+                    <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                      Checks saved Production offers with eBay. If the access token is expired, verification refreshes and saves a token through OAuth. This does not publish, revise, end, or delete listings.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleVerifyProductionListings}
+                    disabled={verifyingListings}
+                    className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    {verifyingListings ? "Verifying..." : "Verify Production listings"}
+                  </button>
+                </div>
+
+                {listingVerificationError && (
+                  <p role="alert" className="mt-3 text-sm text-red-600 dark:text-red-400">
+                    {listingVerificationError}
+                  </p>
+                )}
+                {tokenRefreshNotice && (
+                  <p role="status" className="mt-3 text-sm text-gray-600 dark:text-gray-400">
+                    If the saved access token was expired, ListNexus refreshed and saved it through the existing eBay OAuth flow. This changes connection credentials only, not marketplace listings.
+                  </p>
+                )}
+                {noProductionMappings && !listingVerificationError && !verifyingListings && (
+                  <p className="mt-2 text-sm text-gray-600 dark:text-gray-400">No eBay Production listing mappings were found.</p>
+                )}
+                {listingVerificationResults.length > 0 && (
+                  <ul className="mt-3 space-y-2">
+                    {listingVerificationResults.map((result) => {
+                      const stateLabel = result.result === "confirmed-active"
+                        ? "Confirmed active"
+                        : result.result === "ended-inactive"
+                          ? "Ended / inactive"
+                          : "Unable to verify";
+                      const stateClass = result.result === "confirmed-active"
+                        ? "text-green-700 dark:text-green-300"
+                        : result.result === "ended-inactive"
+                          ? "text-amber-700 dark:text-amber-300"
+                          : "text-red-700 dark:text-red-300";
+                      return (
+                        <li key={result.mappingId} className="rounded-md bg-gray-50 p-3 text-sm dark:bg-gray-800">
+                          <p className="font-medium">{result.title}{result.sku ? ` (SKU ${result.sku})` : ""}: <span className={stateClass}>{stateLabel}</span></p>
+                          <p className="mt-1 text-gray-600 dark:text-gray-300">{result.message}</p>
+                          <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                            Listing {result.listingId ?? "unavailable"} · eBay status {result.ebayStatus ?? "not returned"} · saved status {result.storedStatus}
+                          </p>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            <div className="rounded-lg border p-4 dark:border-gray-700">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h3 className="font-semibold">eBay Seller Setup</h3>
+                  <p className="mt-1 text-sm text-gray-600 dark:text-gray-400">
+                    Choose existing eBay policies and an enabled ship-from location. These defaults are used for publishing only; they do not create or change anything on eBay.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadSellerSetup(sellerEnvironment)}
+                  disabled={!ebayConnected || sellerSetupLoading}
+                  className="rounded-lg border px-3 py-2 text-sm font-semibold hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:hover:bg-gray-800"
+                >
+                  {sellerSetupLoading ? "Refreshing..." : "Refresh eBay lists"}
+                </button>
+              </div>
+
+              <div className="mt-4 grid gap-4 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="seller-environment" className="mb-1 block text-sm font-medium">Connected eBay account / environment</label>
+                  <select
+                    id="seller-environment"
+                    value={sellerEnvironment}
+                    onChange={(event) => setSellerEnvironment(event.target.value as SellerEnvironment)}
+                    className="w-full rounded-lg border px-3 py-2 dark:border-gray-600 dark:bg-gray-800"
+                  >
+                    <option value="PRODUCTION">Production</option>
+                    <option value="SANDBOX">Sandbox</option>
+                  </select>
+                  <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">Marketplace: {sellerSetup?.marketplaceId ?? "EBAY_US"}. Defaults are saved separately for each environment.</p>
+                </div>
+                <div className="flex items-end">
+                  <a
+                    href="https://www.ebay.com/sh/ovw"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-sm font-medium text-blue-600 hover:underline dark:text-blue-400"
+                  >
+                    Open eBay Seller Hub setup
+                  </a>
+                </div>
+              </div>
+
+              {!ebayConnected && (
+                <p className="mt-4 rounded-md bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+                  Connect your eBay Production account above to load seller locations and policies. You can still create products, upload images, and prepare AI drafts without completing this setup.
+                </p>
+              )}
+              {sellerSetupLoading && <p className="mt-4 text-sm text-gray-600 dark:text-gray-400">Loading eBay locations and business policies...</p>}
+              {sellerSetupError && <p role="alert" className="mt-4 text-sm text-red-600 dark:text-red-400">{sellerSetupError}</p>}
+
+              {sellerSetup && (
+                <>
+                  <div className="mt-4 space-y-4">
+                    <div>
+                      <label htmlFor="seller-location" className="mb-1 block text-sm font-medium">Ship-from inventory location</label>
+                      <select
+                        id="seller-location"
+                        value={sellerSelection.merchantLocationKey ?? ""}
+                        onChange={(event) => setSellerSelection((current) => ({ ...current, merchantLocationKey: event.target.value }))}
+                        className="w-full rounded-lg border px-3 py-2 dark:border-gray-600 dark:bg-gray-800"
+                      >
+                        <option value="">Select an enabled location</option>
+                        {sellerSetup.locations.map((location) => (
+                          <option key={location.merchantLocationKey} value={location.merchantLocationKey}>{location.name}</option>
+                        ))}
+                      </select>
+                      {sellerSetup.locations.length === 0 && <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">No enabled location is available. Add the real shipping origin in eBay Seller Hub, then refresh.</p>}
+                    </div>
+
+                    {(["fulfillment", "payment", "return"] as const).map((kind) => {
+                      const label = kind === "fulfillment" ? "Default shipping / fulfillment policy" : `${kind[0].toUpperCase()}${kind.slice(1)} policy`;
+                      return (
+                        <div key={kind}>
+                          <label htmlFor={`seller-policy-${kind}`} className="mb-1 block text-sm font-medium">{label}</label>
+                          <select
+                            id={`seller-policy-${kind}`}
+                            value={sellerSelection[kind] ?? ""}
+                            onChange={(event) => setSellerSelection((current) => ({ ...current, [kind]: event.target.value }))}
+                            className="w-full rounded-lg border px-3 py-2 dark:border-gray-600 dark:bg-gray-800"
+                          >
+                            <option value="">Select a policy</option>
+                            {sellerSetup.policies[kind].map((policy) => <option key={policy.id} value={policy.id}>{policy.name}</option>)}
+                          </select>
+                          {sellerSetup.policies[kind].length === 0 && <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">No {kind} policy was found. Create it in eBay Seller Hub, then refresh.</p>}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="mt-5 rounded-lg bg-gray-50 p-4 dark:bg-gray-800">
+                    <h4 className="font-semibold">eBay publishing checklist — {sellerEnvironment === "PRODUCTION" ? "Production" : "Sandbox"}</h4>
+                    <ul className="mt-2 grid gap-2 sm:grid-cols-2">
+                      {sellerChecklist.map((item) => {
+                        const complete = item.key === "merchantLocationKey"
+                          ? sellerSetup.locations.some((location) => location.merchantLocationKey === sellerSelection.merchantLocationKey)
+                          : sellerSetup.policies[item.key as SellerPolicyKind].some((policy) => policy.id === sellerSelection[item.key as SellerPolicyKind]);
+                        return <li key={item.key} className={`text-sm ${complete ? "text-green-700 dark:text-green-300" : "text-amber-700 dark:text-amber-300"}`}>{complete ? "✓" : "○"} {item.label}</li>;
+                      })}
+                    </ul>
+                  </div>
+                  <div className="mt-4 flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={handleSaveSellerSetup}
+                      disabled={sellerSetupSaving || sellerSetupLoading}
+                      className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {sellerSetupSaving ? "Saving..." : "Save seller defaults"}
+                    </button>
+                    {sellerSetupMessage && <p role="status" className="text-sm text-green-700 dark:text-green-300">{sellerSetupMessage}</p>}
+                  </div>
+                </>
+              )}
             </div>
 
             <div className="flex items-center justify-between rounded-lg border p-4 dark:border-gray-700">

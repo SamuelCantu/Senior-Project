@@ -1,7 +1,7 @@
 "use client";
 
 // React state lets us store the values entered into the form.
-import { use, useState, useEffect, type FormEvent } from "react";
+import { useState, useEffect, type FormEvent } from "react";
 
 // Link lets the user navigate back to the login page.
 import Link from "next/link";

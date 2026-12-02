@@ -1,4 +1,5 @@
-import OpenAI from "openai";
+import OpenAI, { APIError } from "openai";
+import type { ResponseInputContent } from "openai/resources/responses/responses";
 
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
@@ -48,8 +49,8 @@ async function withRetry<T>(
   ) {
     try {
       return await operation();
-    } catch (error: any) {
-      const status = error?.status;
+    } catch (error: unknown) {
+      const status = error instanceof APIError ? error.status : undefined;
 
       const retryable =
         status === 408 ||
@@ -355,7 +356,7 @@ Remember that the seller can change every field before approval.
      * OpenAI can receive the JPG URLs directly.
      * =====================================================
      */
-    const content: any[] = [
+    const content: ResponseInputContent[] = [
       {
         type: "input_text",
         text: prompt,
@@ -694,21 +695,23 @@ Remember that the seller can change every field before approval.
           draft.status,
       },
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error(
       "OpenAI listing generation error:",
       error
     );
 
+    const status = error instanceof APIError ? error.status : undefined;
+
     /*
      * Temporary provider problem.
      */
     if (
-      error?.status === 429 ||
-      error?.status === 500 ||
-      error?.status === 502 ||
-      error?.status === 503 ||
-      error?.status === 504
+      status === 429 ||
+      status === 500 ||
+      status === 502 ||
+      status === 503 ||
+      status === 504
     ) {
       return Response.json(
         {

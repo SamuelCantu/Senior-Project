@@ -12,6 +12,7 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    "csci-3342-web-development-fall-2026-final-project-group-28/**",
   ]),
 ]);
 

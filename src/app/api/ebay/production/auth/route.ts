@@ -176,7 +176,7 @@ export async function GET(request: NextRequest) {
       maxAge: isPopup ? transaction.maxAge : 0,
     });
     return response;
-  } catch (error) {
+  } catch {
     console.error("eBay Production OAuth start failed.");
 
     if (isPopup) return settingsRedirect(request, "start-failed");

@@ -489,13 +489,18 @@ This is a draft. Do not invent missing details.
           draft.status,
       },
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error(
       "Gemini listing generation error:",
       error
     );
 
-    if (error?.status === 503) {
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "status" in error &&
+      error.status === 503
+    ) {
       return Response.json(
         {
           error:

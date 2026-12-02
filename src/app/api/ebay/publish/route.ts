@@ -109,7 +109,10 @@ async function readEbayResponse(
  * Return eBay's best error message.
  */
 function getEbayErrorMessage(
-  data: any,
+  data: {
+    errors?: Array<{ longMessage?: string; message?: string }>;
+    message?: string;
+  },
   fallback: string
 ) {
   return (
@@ -822,8 +825,11 @@ export async function POST(
      * Convert frontend descriptor selections into
      * Inventory API conditionDescriptors.
      */
-    const ebayConditionDescriptors:
-      any[] =
+    const ebayConditionDescriptors: Array<{
+      name: string;
+      additionalInfo?: string;
+      values?: string[];
+    }> =
         [];
 
     for (
@@ -1009,11 +1015,7 @@ export async function POST(
       );
     }
 
-    const policyByType =
-      new Map<
-        string,
-        any
-      >();
+    const policyByType = new Map<string, { id: string; policy_type: string }>();
 
     for (
       const policy of
@@ -1103,11 +1105,11 @@ export async function POST(
       );
     }
 
-    const mappingByPolicy =
-      new Map<
-        string,
-        any
-      >();
+    const mappingByPolicy = new Map<string, {
+      business_policy_id: string;
+      external_policy_id: string | null;
+      sync_status: string;
+    }>();
 
     for (
       const mapping of
@@ -1351,8 +1353,21 @@ export async function POST(
      * item with the seller-approved ListNexus data.
      */
 
-    const inventoryItemBody:
-      any =
+    const inventoryItemBody: {
+      availability: { shipToLocationAvailability: { quantity: number } };
+      condition: string;
+      product: {
+        title: string;
+        description: string;
+        aspects: Record<string, string[]>;
+        imageUrls: string[];
+      };
+      conditionDescriptors?: Array<{
+        name: string;
+        additionalInfo?: string;
+        values?: string[];
+      }>;
+    } =
         {
           availability: {
             shipToLocationAvailability:

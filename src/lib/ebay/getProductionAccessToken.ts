@@ -9,6 +9,11 @@ type EbayRefreshResponse = {
 export async function getProductionEbayAccessToken(
   userId: string
 ) {
+  const { accessToken } = await getProductionEbayAccessTokenWithStatus(userId);
+  return accessToken;
+}
+
+export async function getProductionEbayAccessTokenWithStatus(userId: string) {
   const admin = createAdminClient();
 
   /*
@@ -49,7 +54,7 @@ export async function getProductionEbayAccessToken(
     expiresAt >
     Date.now() + 60 * 1000
   ) {
-    return account.access_token;
+    return { accessToken: account.access_token, refreshed: false };
   }
 
   /*
@@ -106,13 +111,9 @@ export async function getProductionEbayAccessToken(
   );
 
   if (!response.ok) {
-    const errorText =
-      await response.text();
-
     console.error(
       "eBay Production token refresh failed:",
-      response.status,
-      errorText
+      response.status
     );
 
     throw new Error(
@@ -178,5 +179,5 @@ export async function getProductionEbayAccessToken(
     );
   }
 
-  return token.access_token;
+  return { accessToken: token.access_token, refreshed: true };
 }

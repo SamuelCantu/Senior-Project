@@ -6,23 +6,6 @@ import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import AuthNav from "@/components/AuthNav";
 
-type BonanzaItem = {
-  id: string | number;
-  title: string;
-  price?: string | number | null;
-  quantity?: string | number | null;
-  status?: string | null;
-};
-
-type BonanzaInventory = {
-  success: boolean;
-  marketplace: string;
-  booth: string;
-  totalListings: number;
-  items: BonanzaItem[];
-  error?: string;
-};
-
 export default function DashboardPage() {
   const router = useRouter();
   const [displayName, setDisplayName] = useState("");
@@ -33,12 +16,11 @@ export default function DashboardPage() {
   const [activeListings, setActiveListings] = useState(0);
   const [drafts, setDrafts] = useState(0);
   const [inventoryItems, setInventoryItems] = useState(0);
-
-  // Live, read-only Bonanza inventory panel from Joshua's dashboard.
-  const [inventory, setInventory] = useState<BonanzaInventory | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [refreshKey, setRefreshKey] = useState(0);
+  const [lowStockItems, setLowStockItems] = useState(0);
+  const [outOfStockItems, setOutOfStockItems] = useState(0);
+  const [inventoryError, setInventoryError] = useState("");
+  const [setupProductCount, setSetupProductCount] = useState(0);
+  const [setupImageProductCount, setSetupImageProductCount] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -70,50 +52,64 @@ export default function DashboardPage() {
         setDisplayName(String(savedName).trim().split(/\s+/)[0]);
 
 
-        const [productCountResult, draftCountResult, productsResult] =
-          await Promise.all([
-            supabase
-              .from("products")
-              .select("*", { count: "exact", head: true })
-              .eq("user_id", user.id),
-            supabase
-              .from("listing_drafts")
-              .select("*", { count: "exact", head: true })
-              .eq("user_id", user.id),
-            supabase
-              .from("products")
-              .select("id")
-              .eq("user_id", user.id),
-          ]);
+        const [draftCountResult, productsResult, classificationResponse] = await Promise.all([
+          supabase
+            .from("listing_drafts")
+            .select("*", { count: "exact", head: true })
+            .eq("user_id", user.id),
+          supabase
+            .from("products")
+            .select("id, quantity, product_images(id)")
+            .eq("user_id", user.id),
+          fetch("/api/inventory/classification", { cache: "no-store" }).catch((error: unknown) => {
+            console.error("Dashboard inventory classification request failed:", error);
+            return null;
+          }),
+        ]);
 
         if (cancelled) return;
 
-        if (productCountResult.error) {
-          console.error("Could not count inventory items:", productCountResult.error);
+        let classificationData = null;
+        if (classificationResponse) {
+          try {
+            classificationData = await classificationResponse.json();
+          } catch (error) {
+            console.error("Dashboard inventory classification response was invalid:", error);
+          }
         }
+
         if (draftCountResult.error) {
           console.error("Could not count listing drafts:", draftCountResult.error);
         }
         if (productsResult.error) {
           console.error("Could not load products for active listings:", productsResult.error);
+          setSetupProductCount(0);
+          setSetupImageProductCount(0);
+          setInventoryError("Could not load your inventory counts. Refresh the page to try again.");
         }
-
-        setInventoryItems(productCountResult.count ?? 0);
+        if (!classificationResponse?.ok || !classificationData?.classifications) {
+          console.error("Could not determine dashboard inventory classifications:", classificationData?.error);
+          setInventoryError("We couldn't load eBay Production listing status. Your inventory is unchanged. Refresh the page to try again.");
+        }
         setDrafts(draftCountResult.count ?? 0);
 
-        const productIds = (productsResult.data ?? []).map((product) => product.id);
-        if (productIds.length > 0) {
-          const { count, error: listingsError } = await supabase
-            .from("marketplace_listings")
-            .select("*", { count: "exact", head: true })
-            .in("product_id", productIds)
-            .eq("status", "ACTIVE").eq("environment", "PRODUCTION");
-
-          if (listingsError) {
-            console.error("Could not count active listings:", listingsError);
-          } else if (!cancelled) {
-            setActiveListings(count ?? 0);
-          }
+        const userProducts = productsResult.data ?? [];
+        setSetupProductCount(userProducts.length);
+        setSetupImageProductCount(userProducts.filter((product) => product.product_images.length > 0).length);
+        setInventoryItems(userProducts.length);
+        if (classificationResponse?.ok && classificationData?.classifications && !cancelled) {
+          const activeProducts = userProducts.filter(
+            (product) => classificationData.classifications[product.id] === "active-production"
+          );
+          setActiveListings(classificationData.activeListingCount ?? activeProducts.length);
+          setInventoryItems(activeProducts.length);
+          setLowStockItems(activeProducts.filter((product) => product.quantity >= 1 && product.quantity <= 3).length);
+          setOutOfStockItems(activeProducts.filter((product) => product.quantity === 0).length);
+        } else {
+          setInventoryItems(0);
+          setLowStockItems(0);
+          setOutOfStockItems(0);
+          setActiveListings(0);
         }
       } catch (err) {
         console.error("Could not load dashboard user:", err);
@@ -129,43 +125,10 @@ export default function DashboardPage() {
     };
   }, [router]);
 
-  useEffect(() => {
-    if (!authenticated) return;
-    const controller = new AbortController();
-
-    async function loadInventory() {
-      setLoading(true);
-      setError(null);
-
-      try {
-        const response = await fetch("/api/bonanza/inventory", {
-          cache: "no-store",
-          signal: controller.signal,
-        });
-        const data: BonanzaInventory = await response.json();
-
-        if (!response.ok || !data.success) {
-          throw new Error(data.error || "Failed to load Bonanza inventory");
-        }
-        if (!controller.signal.aborted) setInventory(data);
-      } catch (err) {
-        if (controller.signal.aborted) return;
-        setError(err instanceof Error ? err.message : "Unable to connect to Bonanza");
-        setInventory(null);
-      } finally {
-        if (!controller.signal.aborted) setLoading(false);
-      }
-    }
-
-    void loadInventory();
-    return () => controller.abort();
-  }, [authenticated, refreshKey]);
-
-  const items = inventory?.items ?? [];
   const overview = [
     { label: "Active listings", value: String(activeListings), href: "/dashboard/listings", linkText: "View active listings" },
     { label: "Drafts", value: String(drafts), href: "/dashboard/drafts", linkText: "View drafts" },
-    { label: "Inventory items", value: String(inventoryItems), href: "/dashboard/inventory", linkText: "Manage inventory" },
+    { label: "Production-active products", value: String(inventoryItems), href: "/dashboard/inventory?view=active", linkText: "Manage active inventory" },
   ];
 
   if (checkingAuth || !authenticated) {
@@ -203,92 +166,74 @@ export default function DashboardPage() {
           </p>
         </section>
 
-        <div className="flex flex-col gap-8 lg:flex-row">
-          <section className="min-w-0 flex-1 rounded-[14px] border border-[#2e2e2e] bg-[#f5f5f5] p-4 dark:border-gray-700 dark:bg-gray-900">
-            <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b pb-4 dark:border-gray-700">
-              <div>
-                <h2 className="text-xl font-semibold">Bonanza Inventory</h2>
-                <p className="text-sm text-gray-500 dark:text-gray-400">
-                  {inventory ? `Booth: ${inventory.booth}` : "Marketplace inventory"}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setRefreshKey((current) => current + 1)}
-                disabled={loading}
-                className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-              >
-                {loading ? "Loading..." : "Refresh"}
-              </button>
-            </div>
-
-            {loading ? (
-              <div className="flex min-h-[360px] items-center justify-center">
-                <p className="text-lg text-gray-500 dark:text-gray-400">
-                  Loading Bonanza inventory...
-                </p>
-              </div>
-            ) : error ? (
-              <div className="flex min-h-[360px] flex-col items-center justify-center gap-3 text-center">
-                <h2 className="text-xl font-semibold text-red-600 dark:text-red-400">
-                  Unable to load inventory
-                </h2>
-                <p className="text-gray-500 dark:text-gray-400">{error}</p>
-                <button
-                  type="button"
-                  onClick={() => setRefreshKey((current) => current + 1)}
-                  className="text-blue-600 underline dark:text-blue-400"
-                >
-                  Try again
-                </button>
-              </div>
-            ) : items.length === 0 ? (
-              <div className="flex min-h-[360px] items-center justify-center text-center">
-                <div>
-                  <h2 className="text-[2.1rem] font-semibold text-black dark:text-gray-100">
-                    No Bonanza listings yet
-                  </h2>
-                  <p className="mt-6 text-[1.15rem] italic text-gray-500 dark:text-gray-400">
-                    Start with a product and create your first marketplace listing.
-                  </p>
-                  <Link
-                    className="mt-8 inline-block text-blue-600 underline decoration-blue-600 underline-offset-4 dark:text-blue-400"
-                    href="/ai"
-                  >
-                    Create your first listing
-                  </Link>
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                {items.map((item) => (
-                  <div
-                    key={item.id}
-                    className="rounded-lg border border-gray-300 bg-white p-5 dark:border-gray-700 dark:bg-gray-800"
-                  >
-                    <h3 className="text-lg font-semibold">{item.title}</h3>
-                    <div className="mt-3 flex flex-wrap gap-5 text-sm text-gray-600 dark:text-gray-300">
-                      <p>
-                        <strong>Price:</strong>{" "}
-                        {item.price != null && Number(item.price) > 0
-                          ? `$${Number(item.price).toFixed(2)}`
-                          : "Not set"}
-                      </p>
-                      <p>
-                        <strong>Quantity:</strong> {item.quantity ?? "Not available"}
-                      </p>
-                      <p>
-                        <strong>Status:</strong> {item.status ?? "Not available"}
-                      </p>
-                    </div>
-                    <p className="mt-3 text-xs text-gray-400">
-                      Bonanza Item ID: {item.id}
-                    </p>
-                  </div>
-                ))}
-              </div>
-            )}
+        {(setupProductCount === 0 || setupImageProductCount === 0 || drafts === 0) && (
+          <section className="mb-8 rounded-[14px] border border-blue-200 bg-blue-50 p-5 dark:border-blue-900 dark:bg-blue-950" aria-labelledby="getting-started-title">
+            <h2 id="getting-started-title" className="text-xl font-semibold">Getting started</h2>
+            <p className="mt-1 text-sm text-gray-700 dark:text-gray-300">Only product details and at least one photo are needed to generate an AI draft. Marketplace connection and shipping details are only needed if you choose to publish.</p>
+            <ol className="mt-4 grid gap-3 text-sm sm:grid-cols-3">
+              <li className="rounded-lg bg-white p-3 dark:bg-gray-900"><span className="font-semibold">{setupProductCount > 0 ? "✓" : "1."} Create a product</span><p className="mt-1 text-gray-600 dark:text-gray-400">Title, price, quantity, and one photo.</p>{setupProductCount === 0 && <Link className="mt-2 inline-block font-semibold text-blue-600 hover:underline dark:text-blue-400" href="/products/new">Add your first product</Link>}</li>
+              <li className="rounded-lg bg-white p-3 dark:bg-gray-900"><span className="font-semibold">{setupImageProductCount > 0 ? "✓" : "2."} Add a photo</span><p className="mt-1 text-gray-600 dark:text-gray-400">AI requires at least one saved product image.</p></li>
+              <li className="rounded-lg bg-white p-3 dark:bg-gray-900"><span className="font-semibold">{drafts > 0 ? "✓" : "3."} Generate a draft</span><p className="mt-1 text-gray-600 dark:text-gray-400">Review AI content before any marketplace submission.</p>{setupImageProductCount > 0 && drafts === 0 && <Link className="mt-2 inline-block font-semibold text-blue-600 hover:underline dark:text-blue-400" href="/ai">Open AI listing</Link>}</li>
+            </ol>
           </section>
+        )}
+
+        <div className="flex flex-col gap-8 lg:flex-row">
+          <div className="grid min-w-0 flex-1 grid-cols-1 gap-5 xl:grid-cols-[minmax(0,2fr)_minmax(220px,1fr)]">
+            <section className="rounded-[14px] border border-[#2e2e2e] bg-[#f5f5f5] p-5 dark:border-gray-700 dark:bg-gray-900">
+              <div className="mb-4 border-b pb-4 dark:border-gray-700">
+                <h2 className="text-xl font-semibold">Inventory Health</h2>
+                <p className="text-sm text-gray-500 dark:text-gray-400">
+                    Production-active eBay inventory only
+                </p>
+              </div>
+              {inventoryError ? (
+                <p role="alert" className="rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200">
+                  {inventoryError} Refresh the page to try again.
+                </p>
+              ) : (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <Link href="/dashboard/inventory?view=active" className="rounded-xl border border-blue-200 bg-blue-100 p-4 text-blue-950 transition hover:bg-blue-200 focus:outline-none focus:ring-2 focus:ring-blue-500 dark:border-blue-800 dark:bg-blue-950 dark:text-blue-100 dark:hover:bg-blue-900">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="font-semibold">Active Products</span>
+                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-6 w-6"><path strokeLinecap="round" strokeLinejoin="round" d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path strokeLinecap="round" strokeLinejoin="round" d="m4.3 7.6 7.7 4.3 7.7-4.3M12 12v9M8 5.2l8 4.5"/></svg>
+                  </div>
+                  <p className="mt-3 text-3xl font-bold">{inventoryItems}</p>
+                  <span className="mt-2 inline-block text-sm font-medium underline underline-offset-2">View active products</span>
+                </Link>
+                <Link href="/dashboard/inventory?view=active&filter=low-stock" className="rounded-xl border border-yellow-300 bg-yellow-100 p-4 text-yellow-950 transition hover:bg-yellow-200 focus:outline-none focus:ring-2 focus:ring-yellow-500 dark:border-yellow-800 dark:bg-yellow-950 dark:text-yellow-100 dark:hover:bg-yellow-900">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="font-semibold">Low Stock</span>
+                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-6 w-6"><path strokeLinecap="round" strokeLinejoin="round" d="M12 3 2.8 19a1.4 1.4 0 0 0 1.2 2h16a1.4 1.4 0 0 0 1.2-2L12 3Z"/><path strokeLinecap="round" strokeLinejoin="round" d="M12 9v4m0 3h.01"/></svg>
+                  </div>
+                  <p className="mt-3 text-3xl font-bold">{lowStockItems}</p>
+                  <span className="mt-2 inline-block text-sm font-medium underline underline-offset-2">View low stock</span>
+                </Link>
+                <Link href="/dashboard/inventory?view=active&filter=out-of-stock" className="rounded-xl border border-red-300 bg-red-100 p-4 text-red-950 transition hover:bg-red-200 focus:outline-none focus:ring-2 focus:ring-red-500 dark:border-red-800 dark:bg-red-950 dark:text-red-100 dark:hover:bg-red-900">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="font-semibold">Out of Stock</span>
+                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-6 w-6"><circle cx="12" cy="12" r="9"/><path strokeLinecap="round" strokeLinejoin="round" d="M12 8v5m0 3h.01"/></svg>
+                  </div>
+                  <p className="mt-3 text-3xl font-bold">{outOfStockItems}</p>
+                  <span className="mt-2 inline-block text-sm font-medium underline underline-offset-2">View out of stock</span>
+                </Link>
+              </div>
+              )}
+            </section>
+
+            <section className="flex flex-col justify-center gap-4 rounded-[14px] border border-[#2e2e2e] bg-white p-5 dark:border-gray-700 dark:bg-gray-900">
+              <div>
+                <h2 className="text-lg font-semibold">eBay Inventory</h2>
+                <p className="mt-1 text-sm text-gray-600 dark:text-gray-400">
+                  Active eBay Production listings
+                </p>
+              </div>
+              <div className="flex items-center justify-between gap-4 xl:flex-col xl:items-start">
+                <span className="text-3xl font-bold">{inventoryError ? "—" : activeListings}</span>
+                <Link href="/dashboard/listings" className="text-sm font-semibold text-blue-600 hover:underline dark:text-blue-400">View eBay listings</Link>
+              </div>
+            </section>
+          </div>
 
           <aside className="w-full space-y-5 lg:w-[340px]">
             {overview.map((item) => (
@@ -299,7 +244,7 @@ export default function DashboardPage() {
                 <p className="text-sm text-gray-600 dark:text-gray-400">
                   {item.label}
                 </p>
-                {item.label === "Inventory items" && inventoryItems === 0 ? (
+                {item.label === "Production-active products" && inventoryItems === 0 ? (
                   <p className="mt-2 text-sm text-gray-600 dark:text-gray-400">
                     Your inventory is empty. Add your first product to get started.
                   </p>
@@ -313,7 +258,7 @@ export default function DashboardPage() {
                   >
                     {item.linkText}
                   </Link>
-                  {item.label === "Inventory items" && (
+                  {item.label === "Production-active products" && (
                     <Link
                       href="/products/new"
                       className="rounded-lg bg-blue-600 px-3 py-2 text-sm font-semibold text-white hover:bg-blue-700"

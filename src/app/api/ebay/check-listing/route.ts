@@ -283,17 +283,31 @@ export async function GET() {
               const responseText =
                 await response.text();
 
-              let offerData:
-                any = null;
+              let offerData: {
+                offerId?: string;
+                sku?: string;
+                status?: string;
+                marketplaceId?: string;
+                availableQuantity?: number;
+                categoryId?: string;
+                pricingSummary?: { price?: unknown };
+                listing?: Record<string, unknown>;
+                errors?: Array<{
+                  longMessage?: string;
+                  message?: string;
+                }>;
+                raw?: string;
+              } | null = null;
 
               if (
                 responseText
               ) {
                 try {
+                  const parsed: unknown = JSON.parse(responseText);
                   offerData =
-                    JSON.parse(
-                      responseText
-                    );
+                    typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+                      ? parsed as NonNullable<typeof offerData>
+                      : null;
                 } catch {
                   offerData = {
                     raw:
@@ -381,22 +395,22 @@ export async function GET() {
                     true,
 
                   offerId:
-                    offerData.offerId,
+                    offerData?.offerId,
 
                   sku:
-                    offerData.sku,
+                    offerData?.sku,
 
                   status:
-                    offerData.status,
+                    offerData?.status,
 
                   marketplaceId:
-                    offerData.marketplaceId,
+                    offerData?.marketplaceId,
 
                   availableQuantity:
-                    offerData.availableQuantity,
+                    offerData?.availableQuantity,
 
                   categoryId:
-                    offerData.categoryId,
+                    offerData?.categoryId,
 
                   price:
                     offerData
@@ -404,7 +418,7 @@ export async function GET() {
                       ?.price,
 
                   listing:
-                    offerData.listing,
+                    offerData?.listing,
 
                   raw:
                     offerData,

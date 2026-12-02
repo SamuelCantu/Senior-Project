@@ -7,9 +7,19 @@ import { createAdminClient } from "@/lib/supabase/admin";
  * It does not currently ship TypeScript declarations,
  * so we load the CommonJS package directly.
  */
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-const EventNotificationSDK =
-  require("event-notification-nodejs-sdk");
+type EventNotificationSDK = {
+  process: (
+    message: Record<string, unknown>,
+    signature: string,
+    config: ReturnType<typeof getEbayNotificationConfig>,
+    environment: string
+  ) => Promise<number>;
+};
+
+const require = createRequire(import.meta.url);
+const EventNotificationSDK = require(
+  "event-notification-nodejs-sdk"
+) as EventNotificationSDK;
 
 export const runtime = "nodejs";
 
@@ -672,13 +682,23 @@ export async function POST(
       );
     }
 
-    let payload: any;
+    let payload: {
+      metadata?: { topic?: unknown };
+      notification?: {
+        data?: { userId?: unknown; eiasToken?: unknown };
+        notificationId?: unknown;
+      };
+    };
 
     try {
-      payload =
-        JSON.parse(
-          rawBody
+      const parsed: unknown = JSON.parse(rawBody);
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        return Response.json(
+          { error: "Invalid JSON payload." },
+          { status: 400 }
         );
+      }
+      payload = parsed as typeof payload;
     } catch {
       return Response.json(
         {
@@ -698,12 +718,9 @@ export async function POST(
      * =================================================
      */
 
-    if (
-      payload
-        ?.metadata
-        ?.topic !==
-      "MARKETPLACE_ACCOUNT_DELETION"
-    ) {
+    const topic = payload.metadata?.topic;
+
+    if (topic !== "MARKETPLACE_ACCOUNT_DELETION") {
       /*
        * This endpoint is only for account deletion.
        */
@@ -773,25 +790,33 @@ export async function POST(
      * =================================================
      */
 
-    const ebayUserId =
+    const rawEbayUserId =
       payload
         ?.notification
         ?.data
         ?.userId ??
       null;
 
-    const eiasToken =
+    const ebayUserId = typeof rawEbayUserId === "string" ? rawEbayUserId : null;
+
+    const rawEiasToken =
       payload
         ?.notification
         ?.data
         ?.eiasToken ??
       null;
 
-    const notificationId =
+    const eiasToken = typeof rawEiasToken === "string" ? rawEiasToken : null;
+
+    const rawNotificationId =
       payload
         ?.notification
         ?.notificationId ??
       "unknown";
+
+    const notificationId = typeof rawNotificationId === "string"
+      ? rawNotificationId
+      : "unknown";
 
     /*
      * Never log the eBay user ID, username,
@@ -905,3 +930,4 @@ export async function POST(
     );
   }
 }
+import { createRequire } from "node:module";

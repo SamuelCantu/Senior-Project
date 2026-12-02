@@ -1,6 +1,8 @@
 "use client";
 
 import { ChangeEvent, useState, useEffect } from "react";
+import Image from "next/image";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 
 import { createClient } from "@/lib/supabase/client";
@@ -82,6 +84,7 @@ export default function NewProductPage() {
 
   const [message, setMessage] =
     useState("");
+  const [createdProductId, setCreatedProductId] = useState<string | null>(null);
 
   /*
    * =====================================================
@@ -377,19 +380,13 @@ export default function NewProductPage() {
         );
       }
 
+      setCreatedProductId(product.id);
+
       /*
        * =================================================
        * UPLOAD IMAGES
        * =================================================
        */
-
-      const imageRows: {
-        product_id: string;
-        image_url: string;
-        storage_path: string;
-        sort_order: number;
-        is_primary: boolean;
-      }[] = [];
 
       for (
         let index = 0;
@@ -473,55 +470,20 @@ export default function NewProductPage() {
               storagePath
             );
 
-        imageRows.push({
-          product_id:
-            product.id,
+        const { error: imageInsertError } = await supabase
+          .from("product_images")
+          .insert({
+            product_id: product.id,
+            image_url: publicUrlData.publicUrl,
+            storage_path: storagePath,
+            sort_order: index,
+            is_primary: index === 0,
+          });
 
-          image_url:
-            publicUrlData.publicUrl,
-
-          storage_path:
-            storagePath,
-
-          sort_order:
-            index,
-
-          /*
-           * First image becomes primary image.
-           */
-          is_primary:
-            index === 0,
-        });
-      }
-
-      /*
-       * =================================================
-       * SAVE IMAGE RECORDS
-       * =================================================
-       */
-
-      const {
-        error:
-          imageInsertError,
-      } = await supabase
-        .from(
-          "product_images"
-        )
-        .insert(
-          imageRows
-        );
-
-      if (
-        imageInsertError
-      ) {
-        console.error(
-          imageInsertError
-        );
-
-        throw new Error(
-          imageInsertError.message ||
-            "Images were uploaded, but ListNexus could not save the image records."
-        );
+        if (imageInsertError) {
+          console.error("Could not save product image record:", imageInsertError);
+          throw new Error(`The product was created, but ListNexus could not save the record for ${file.name}. You can continue with any images already saved.`);
+        }
       }
 
       /*
@@ -538,9 +500,9 @@ export default function NewProductPage() {
        * /ai loads newest products first, so the product
        * we just created should become the first product.
        */
-      router.push(
-        "/ai"
-      );
+      setTimeout(() => {
+        router.push(`/ai?productId=${encodeURIComponent(product.id)}`);
+      }, 700);
     } catch (
       saveError
     ) {
@@ -583,27 +545,27 @@ export default function NewProductPage() {
       {/* NAVIGATION */}
 
       <nav className="flex items-center justify-between bg-white px-10 py-6 shadow-sm dark:bg-gray-900">
-        <a
+        <Link
           href="/"
           className="text-2xl font-bold text-blue-600"
         >
           ListNexus
-        </a>
+        </Link>
 
         <div className="flex gap-6 text-sm font-medium">
-          <a
+          <Link
             href="/"
             className="hover:text-blue-600"
           >
             Home
-          </a>
+          </Link>
 
-          <a
+          <Link
             href="/ai"
             className="hover:text-blue-600"
           >
             AI Listing
-          </a>
+          </Link>
         </div>
       </nav>
 
@@ -884,10 +846,13 @@ export default function NewProductPage() {
                         }
                         className="overflow-hidden rounded-lg border dark:border-gray-800"
                       >
-                        <img
+                        <Image
                           src={
                             image.previewUrl
                           }
+                          width={600}
+                          height={400}
+                          unoptimized
                           alt={`Selected product image ${
                             index + 1
                           }`}
@@ -916,7 +881,7 @@ export default function NewProductPage() {
                               )
                             }
                             disabled={
-                              saving
+                              saving || Boolean(message)
                             }
                             className="mt-2 text-sm font-semibold text-red-600 hover:underline"
                           >
@@ -935,6 +900,13 @@ export default function NewProductPage() {
             {error && (
               <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-red-700 dark:border-red-900 dark:bg-red-950 dark:text-red-300">
                 {error}
+                {createdProductId && (
+                  <p className="mt-2">
+                    <Link className="font-semibold underline" href={`/ai?productId=${encodeURIComponent(createdProductId)}`}>
+                      Continue with this product in AI Listing
+                    </Link>
+                  </p>
+                )}
               </div>
             )}
 

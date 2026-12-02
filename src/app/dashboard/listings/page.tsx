@@ -15,7 +15,7 @@ type MarketplaceListing = {
   price: number | string | null;
   quantity: number;
   status: string;
-  enviroment: string | null;
+  environment: string | null;
 
   productTitle: string;
 };
@@ -101,7 +101,7 @@ export default function ActiveListingsPage() {
           price,
           quantity,
           status,
-          enviroment
+          environment
         `)
         .in("product_id", productIds)
         .order("created_at", {
@@ -264,7 +264,7 @@ export default function ActiveListingsPage() {
                 {listings.map((listing) => {
                   const visible =
                     listing.status === "ACTIVE" &&
-                    listing.enviroment === "PRODUCTION";
+                    listing.environment === "PRODUCTION";
 
                   return (
                     <tr

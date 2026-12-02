@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import Image from "next/image";
+import Link from "next/link";
 import { createClient } from "@/lib/supabase/client";
 import BonanzaPreview from "./BonanzaPreview";
 import BonanzaPreparation from "./BonanzaPreparation";
@@ -111,7 +113,7 @@ type EbayPreparation = {
 
     conditionOptions: EbayConditionOption[];
 
-    conditionPolicy: any;
+    conditionPolicy: unknown;
   };
 };
 
@@ -125,6 +127,9 @@ type EbayProductionLocation = {
   merchantLocationKey: string;
   name: string;
 };
+
+type EbaySellerPolicy = { id: string; name: string };
+type EbaySellerPolicies = { payment: EbaySellerPolicy[]; fulfillment: EbaySellerPolicy[]; return: EbaySellerPolicy[] };
 
 /*
  * =====================================================
@@ -145,9 +150,7 @@ export default function GenerateListingPage() {
 
   const [selectedProductId, setSelectedProductId] =
     useState("");
-
-  const [quantityInput, setQuantityInput] =
-    useState("");
+  const [quantityOverride, setQuantityOverride] = useState<string | null>(null);
 
   const [savingQuantity, setSavingQuantity] =
     useState(false);
@@ -163,6 +166,7 @@ export default function GenerateListingPage() {
 
   const [loadingProducts, setLoadingProducts] =
     useState(true);
+  const [productsLoadError, setProductsLoadError] = useState("");
 
   const [generating, setGenerating] =
     useState(false);
@@ -231,6 +235,9 @@ export default function GenerateListingPage() {
     useState<EbayProductionLocation[]>([]);
   const [selectedEbayLocationKey, setSelectedEbayLocationKey] =
     useState("");
+  const [ebaySellerPolicies, setEbaySellerPolicies] = useState<EbaySellerPolicies>({ payment: [], fulfillment: [], return: [] });
+  const [selectedEbayPolicies, setSelectedEbayPolicies] = useState({ payment: "", fulfillment: "", return: "" });
+  const [ebaySellerSetupError, setEbaySellerSetupError] = useState("");
   const [loadingEbayLocations, setLoadingEbayLocations] = useState(false);
   const [creatingEbayLocation, setCreatingEbayLocation] = useState(false);
   const [ebayShippingOrigin, setEbayShippingOrigin] = useState({
@@ -254,6 +261,7 @@ export default function GenerateListingPage() {
         product.id === selectedProductId
     );
   }, [products, selectedProductId]);
+  const quantityInput = quantityOverride ?? selectedProduct?.quantity.toString() ?? "";
 
   /*
    * =====================================================
@@ -449,12 +457,20 @@ export default function GenerateListingPage() {
    */
 
   useEffect(() => {
+    const requestedProductId = new URLSearchParams(window.location.search).get("productId");
     async function loadProducts() {
       setLoadingProducts(true);
       setError("");
 
       const supabase =
         createClient();
+
+      const { data: { user }, error: authError } = await supabase.auth.getUser();
+      if (authError || !user) {
+        setProductsLoadError("Sign in to load your products.");
+        setLoadingProducts(false);
+        return;
+      }
 
       const {
         data,
@@ -477,6 +493,7 @@ export default function GenerateListingPage() {
             is_primary
           )
         `)
+        .eq("user_id", user.id)
         .order(
           "created_at",
           {
@@ -489,9 +506,7 @@ export default function GenerateListingPage() {
           productsError
         );
 
-        setError(
-          "Could not load your ListNexus products."
-        );
+        setProductsLoadError("Could not load your ListNexus products. Refresh to try again.");
 
         setLoadingProducts(false);
 
@@ -501,6 +516,8 @@ export default function GenerateListingPage() {
       const loadedProducts =
         (data ?? []) as Product[];
 
+      setProductsLoadError("");
+
       setProducts(
         loadedProducts
       );
@@ -509,7 +526,9 @@ export default function GenerateListingPage() {
         loadedProducts.length > 0
       ) {
         setSelectedProductId(
-          loadedProducts[0].id
+          requestedProductId && loadedProducts.some((product) => product.id === requestedProductId)
+            ? requestedProductId
+            : loadedProducts[0].id
         );
       }
 
@@ -524,14 +543,6 @@ export default function GenerateListingPage() {
    * KEEP QUANTITY INPUT SYNCED
    * =====================================================
    */
-
-  useEffect(() => {
-    if (selectedProduct) {
-      setQuantityInput(
-        selectedProduct.quantity.toString()
-      );
-    }
-  }, [selectedProduct]);
 
   /*
    * =====================================================
@@ -767,7 +778,7 @@ export default function GenerateListingPage() {
         )
     );
 
-    setQuantityInput(
+    setQuantityOverride(
       updatedProduct.quantity.toString()
     );
 
@@ -795,6 +806,7 @@ export default function GenerateListingPage() {
     setSelectedProductId(
       productId
     );
+    setQuantityOverride(null);
 
     setResult(null);
 
@@ -1406,21 +1418,35 @@ export default function GenerateListingPage() {
 
       setLoadingEbayLocations(true);
       try {
-        const locationResponse = await fetch(
-          "/api/ebay/production/setup-location"
-        );
-        const locationData = await locationResponse.json();
-        if (!locationResponse.ok) {
-          throw new Error(
-            locationData.error || "Could not retrieve eBay Production inventory locations."
-          );
-        }
-        const locations = locationData.locations as EbayProductionLocation[];
+        const setupResponse = await fetch("/api/ebay/seller-setup?environment=PRODUCTION", { cache: "no-store" });
+        const setupData = await setupResponse.json() as {
+          error?: string;
+          selected?: { merchantLocationKey?: string; payment?: string; fulfillment?: string; return?: string };
+          locations?: EbayProductionLocation[];
+          policies?: EbaySellerPolicies;
+        };
+        if (!setupResponse.ok) throw new Error(setupData.error || "Could not load saved eBay seller defaults.");
+        const locations = setupData.locations ?? [];
         setEbayProductionLocations(locations);
-        setSelectedEbayLocationKey((current) =>
-          locations.some((location) => location.merchantLocationKey === current)
-            ? current
-            : locations[0]?.merchantLocationKey ?? ""
+        setEbaySellerPolicies(setupData.policies ?? { payment: [], fulfillment: [], return: [] });
+        setSelectedEbayLocationKey((current) => {
+          const saved = setupData.selected?.merchantLocationKey;
+          if (saved && locations.some((location) => location.merchantLocationKey === saved)) return saved;
+          return locations.some((location) => location.merchantLocationKey === current) ? current : locations[0]?.merchantLocationKey ?? "";
+        });
+        setSelectedEbayPolicies({
+          payment: setupData.selected?.payment ?? "",
+          fulfillment: setupData.selected?.fulfillment ?? "",
+          return: setupData.selected?.return ?? "",
+        });
+        setEbaySellerSetupError("");
+      } catch (setupError) {
+        setEbayProductionLocations([]);
+        setEbaySellerPolicies({ payment: [], fulfillment: [], return: [] });
+        setEbaySellerSetupError(
+          setupError instanceof Error
+            ? setupError.message
+            : "Could not load eBay Seller Setup. You can still save this AI draft and complete setup later."
         );
       } finally {
         setLoadingEbayLocations(false);
@@ -1675,6 +1701,11 @@ export default function GenerateListingPage() {
       return;
     }
 
+    if (!selectedEbayPolicies.payment || !selectedEbayPolicies.fulfillment || !selectedEbayPolicies.return) {
+      setError("Choose a payment, shipping/fulfillment, and return policy in eBay Seller Setup or select policies for this listing.");
+      return;
+    }
+
     /*
      * Final confirmation.
      */
@@ -1729,6 +1760,8 @@ export default function GenerateListingPage() {
 
               merchantLocationKey:
                 selectedEbayLocationKey,
+
+              policies: selectedEbayPolicies,
             }),
           }
         );
@@ -1838,20 +1871,20 @@ export default function GenerateListingPage() {
       {/* NAVIGATION */}
 
       <nav className="flex items-center justify-between bg-white px-10 py-6 shadow-sm dark:bg-gray-900">
-        <a
+        <Link
           href="/"
           className="text-2xl font-bold text-blue-600"
         >
           ListNexus
-        </a>
+        </Link>
 
         <div className="flex gap-6 text-sm font-medium">
-          <a
+          <Link
             href="/"
             className="hover:text-blue-600"
           >
             Home
-          </a>
+          </Link>
 
           <a
             href="/dashboard"
@@ -1904,14 +1937,18 @@ export default function GenerateListingPage() {
               products.length ===
                 0 && (
                 <div className="rounded-lg border border-yellow-300 bg-yellow-50 p-4 text-yellow-900 dark:border-yellow-800 dark:bg-yellow-950 dark:text-yellow-200">
-                  No products were found in your
-                  ListNexus inventory.
+                  No products were found in your ListNexus inventory. Add a product and upload at least one image to begin.
                 </div>
               )}
 
+            {!loadingProducts && productsLoadError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-red-700 dark:border-red-900 dark:bg-red-950 dark:text-red-300" role="alert">
+                {productsLoadError}
+              </div>
+            )}
+
             {!loadingProducts &&
-              products.length >
-                0 && (
+              products.length > 0 && !productsLoadError && (
                 <>
                   {/* PRODUCT SELECTOR */}
 
@@ -2015,7 +2052,7 @@ export default function GenerateListingPage() {
                                 onChange={(
                                   event
                                 ) =>
-                                  setQuantityInput(
+                                  setQuantityOverride(
                                     event
                                       .target
                                       .value
@@ -2101,10 +2138,13 @@ export default function GenerateListingPage() {
                                   }
                                   className="overflow-hidden rounded-lg border bg-gray-50 dark:border-gray-700 dark:bg-gray-800"
                                 >
-                                  <img
+                                  <Image
                                     src={
                                       image.image_url
                                     }
+                                    width={600}
+                                    height={400}
+                                    unoptimized
                                     alt={`Product image ${
                                       index +
                                       1
@@ -3111,6 +3151,10 @@ export default function GenerateListingPage() {
 
                         {!ebayPublishedListing ? (
                           <div className="space-y-4">
+                            <div className="rounded-lg border border-blue-200 bg-blue-50 p-4 text-sm text-blue-900 dark:border-blue-900 dark:bg-blue-950 dark:text-blue-200">
+                              <p>Seller defaults are loaded from your connected eBay Production account. Missing defaults? <a href="/settings" className="font-semibold underline">Complete eBay Seller Setup</a>. Saving AI drafts does not require seller setup.</p>
+                            </div>
+                            {ebaySellerSetupError && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{ebaySellerSetupError} <a href="/settings" className="font-semibold underline">Open eBay Seller Setup</a>.</p>}
                             {loadingEbayLocations ? (
                               <p className="text-sm text-gray-600">Loading eBay Production inventory locations...</p>
                             ) : ebayProductionLocations.length > 0 ? (
@@ -3160,6 +3204,33 @@ export default function GenerateListingPage() {
                                 </button>
                               </div>
                             )}
+                            {(["fulfillment", "payment", "return"] as const).map((kind) => {
+                              const label = kind === "fulfillment" ? "Shipping / fulfillment policy" : `${kind[0].toUpperCase()}${kind.slice(1)} policy`;
+                              const policies = ebaySellerPolicies[kind];
+                              return (
+                                <div key={kind}>
+                                  <label className="mb-2 block font-semibold text-gray-800 dark:text-gray-200" htmlFor={`ebay-${kind}-policy`}>{label}</label>
+                                  <select
+                                    id={`ebay-${kind}-policy`}
+                                    value={selectedEbayPolicies[kind]}
+                                    onChange={(event) => setSelectedEbayPolicies((current) => ({ ...current, [kind]: event.target.value }))}
+                                    disabled={publishingEbay || loadingEbayLocations}
+                                    className="w-full rounded-lg border px-3 py-2 dark:border-gray-600 dark:bg-gray-800"
+                                  >
+                                    <option value="">Select a policy</option>
+                                    {policies.map((policy) => <option key={policy.id} value={policy.id}>{policy.name}</option>)}
+                                  </select>
+                                  {policies.length === 0 && <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">No policy found. <a href="/settings" className="font-semibold underline">Open Seller Setup</a> for details.</p>}
+                                </div>
+                              );
+                            })}
+                            <div className="rounded-lg border p-4 dark:border-gray-700">
+                              <h4 className="font-semibold">Seller requirements</h4>
+                              <ul className="mt-2 grid gap-1 text-sm sm:grid-cols-2">
+                                <li className={ebayProductionLocations.some((location) => location.merchantLocationKey === selectedEbayLocationKey) ? "text-green-700 dark:text-green-300" : "text-amber-700 dark:text-amber-300"}>{selectedEbayLocationKey ? "✓" : "○"} Ship-from location</li>
+                                {(["fulfillment", "payment", "return"] as const).map((kind) => <li key={kind} className={selectedEbayPolicies[kind] ? "text-green-700 dark:text-green-300" : "text-amber-700 dark:text-amber-300"}>{selectedEbayPolicies[kind] ? "✓" : "○"} {kind === "fulfillment" ? "Shipping policy" : `${kind[0].toUpperCase()}${kind.slice(1)} policy`}</li>)}
+                              </ul>
+                            </div>
                             {!ebayPublishValidation.ready &&
                               ebayPublishValidation.missing.length >
                                 0 && (
