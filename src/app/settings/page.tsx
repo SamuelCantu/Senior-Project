@@ -62,7 +62,7 @@ type SellerSetupResponse = {
     scopes: { account: boolean; inventory: boolean };
     sellerRegistrationCompleted: boolean | null;
     sellingPolicyManagement: boolean | null;
-    errors: Record<string, { category: "authorization" | "api"; status: number; message: string; errorCodes: number[] } | undefined>;
+    errors: Record<string, { category: "authorization" | "api"; status: number; message: string; errorCodes: number[]; details: Array<{ errorId?: number; domain?: string; message?: string; longMessage?: string }> } | undefined>;
     missingPolicies: SellerPolicyKind[];
   };
 };
@@ -112,6 +112,8 @@ export default function SettingsPage() {
   const [sellerSetupSaving, setSellerSetupSaving] = useState(false);
   const [sellerSetupError, setSellerSetupError] = useState("");
   const [sellerSetupMessage, setSellerSetupMessage] = useState("");
+  const [enablingBusinessPolicies, setEnablingBusinessPolicies] = useState(false);
+  const [businessPolicyEnrollmentPending, setBusinessPolicyEnrollmentPending] = useState(false);
 
   const refreshEbayStatus = useCallback(async () => {
     try {
@@ -146,6 +148,7 @@ export default function SettingsPage() {
       }
       setSellerSetupApiError(null);
       setSellerSetupResponse(payload);
+      if (payload.readiness.sellingPolicyManagement === true) setBusinessPolicyEnrollmentPending(false);
       const saved = payload.selected ?? {};
       const selection: SellerSetupSelection = {};
       if (payload.locations.some((location) => location.merchantLocationKey === saved.merchantLocationKey)) {
@@ -160,9 +163,11 @@ export default function SettingsPage() {
         else if (available.length === 1) selection[kind] = available[0].id;
       }
       setSellerSelection(selection);
+      return payload;
     } catch (error) {
       setSellerSetupResponse(null);
       setSellerSetupError(error instanceof Error ? error.message : "Could not load eBay seller setup.");
+      return null;
     } finally {
       setSellerSetupLoading(false);
     }
@@ -191,7 +196,38 @@ export default function SettingsPage() {
     } finally {
       setSellerSetupSaving(false);
     }
+  }
 
+  async function handleEnableBusinessPolicies() {
+    if (enablingBusinessPolicies || !window.confirm(`Enable eBay Business Policies for this ${sellerEnvironment.toLowerCase()} account?`)) return;
+    setEnablingBusinessPolicies(true);
+    setSellerSetupError("");
+    setSellerSetupMessage("");
+    try {
+      const response = await fetch("/api/ebay/opt-in-policies", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ environment: sellerEnvironment, confirmed: true }),
+      });
+      const payload = await response.json() as { error?: string; message?: string; pending?: boolean };
+      if (!response.ok && response.status !== 202) {
+        await loadSellerSetup(sellerEnvironment);
+        throw new Error(payload.error || "Could not enable eBay Business Policies.");
+      }
+      const refreshedSetup = await loadSellerSetup(sellerEnvironment);
+      if (response.status === 202 && refreshedSetup?.readiness.sellingPolicyManagement !== true) {
+        setBusinessPolicyEnrollmentPending(true);
+        setSellerSetupMessage(payload.message || "Enrollment is pending confirmation. Refresh seller setup before trying again.");
+      } else {
+        setBusinessPolicyEnrollmentPending(false);
+        setSellerSetupMessage(payload.message || "Business Policies enrollment was confirmed by eBay.");
+      }
+    } catch (failure) {
+      setSellerSetupError(failure instanceof Error ? failure.message : "Could not enable eBay Business Policies.");
+      await loadSellerSetup(sellerEnvironment);
+    } finally {
+      setEnablingBusinessPolicies(false);
+    }
   }
 
   const sellerChecklist = [
@@ -625,8 +661,9 @@ export default function SettingsPage() {
                       <li>{sellerSetup.readiness.scopes.inventory ? "✓" : "○"} sell.inventory access: {sellerSetup.readiness.scopes.inventory ? "location API call succeeded" : "unverified"}</li>
                     </ul>
                     {sellerSetup.readiness.missingPolicies.map((kind) => <p key={kind} className="mt-2 text-sm text-amber-700 dark:text-amber-300">No {kind} policies exist on this eBay account. This is different from an authorization failure; create one in eBay Seller Hub.</p>)}
-                    {Object.entries(sellerSetup.readiness.errors).map(([operation, details]) => details && <p key={operation} role="status" className="mt-2 text-sm text-amber-700 dark:text-amber-300">{operation}: {details.category === "authorization" ? `eBay authorization failed (HTTP ${details.status})` : `eBay API error (HTTP ${details.status})`}: {details.message}{details.errorCodes.length ? ` (eBay error code${details.errorCodes.length === 1 ? "" : "s"} ${details.errorCodes.join(", ")})` : ""}. {details.category === "authorization" ? "Reconnect eBay to renew the required access." : "Retry or check this operation in Seller Setup."}</p>)}
+                    {Object.entries(sellerSetup.readiness.errors).map(([operation, details]) => details && <div key={operation} role="status" className="mt-2 text-sm text-amber-700 dark:text-amber-300"><p>{operation}: {details.category === "authorization" ? `eBay authorization failed (HTTP ${details.status})` : `eBay API error (HTTP ${details.status})`}: {details.message}{details.details.length ? ` (eBay error ID${details.details.length === 1 ? "" : "s"} ${details.details.map((item) => item.errorId ?? "unknown").join(", ")})` : details.errorCodes.length ? ` (eBay error code${details.errorCodes.length === 1 ? "" : "s"} ${details.errorCodes.join(", ")})` : ""}. {details.category === "authorization" ? "Reconnect eBay to renew the required access." : "Retry or check this operation in Seller Setup."}</p>{details.details.map((detail, index) => <p key={`${operation}-${index}`} className="mt-1">{detail.domain ? `${detail.domain}: ` : ""}{detail.longMessage ?? detail.message}</p>)}</div>)}
                     {sellerSetup.readiness.sellerRegistrationCompleted === false && <a href="https://www.ebay.com/sh/ovw" target="_blank" rel="noopener noreferrer" className="mt-2 inline-block text-sm font-medium text-blue-600 hover:underline dark:text-blue-400">Complete seller registration in eBay Seller Hub</a>}
+                    {sellerSetup.readiness.sellingPolicyManagement === false && sellerSetup.readiness.sellerRegistrationCompleted === true && <div className="mt-3 rounded-md border border-amber-300 p-3 dark:border-amber-800"><p>Business Policies are not enabled. You can enroll here or complete setup on eBay.</p><div className="mt-2 flex flex-wrap items-center gap-3"><button type="button" onClick={() => void handleEnableBusinessPolicies()} disabled={enablingBusinessPolicies || businessPolicyEnrollmentPending || sellerSetupLoading} className="rounded-md bg-blue-600 px-3 py-2 text-sm font-semibold text-white disabled:opacity-50">{enablingBusinessPolicies ? "Checking enrollment..." : businessPolicyEnrollmentPending ? "Enrollment pending; refresh to check" : "Enable Business Policies"}</button><a href="https://www.ebay.com/bp/manage" target="_blank" rel="noopener noreferrer" className="font-medium text-blue-600 hover:underline dark:text-blue-400">Open eBay Business Policies</a></div><p className="mt-2 text-xs">You will be asked to confirm before the eBay account is changed. Enrollment is reported only after eBay confirms it.</p></div>}
                     {Object.values(sellerSetup.readiness.errors).some((details) => details?.category === "authorization") && <p className="mt-2 text-sm text-amber-700 dark:text-amber-300">Some eBay access is unauthorized. Disconnect/reconnect eBay to request the required account and inventory permissions.</p>}
                   </div>
                   <div className="mt-4 space-y-4">

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { runSellerSetupMutation } from "../src/lib/ebay/sellerSetupMutations.ts";
 import { getEbaySellerSetupData } from "../src/lib/ebay/sellerSetup.ts";
+import { enableBusinessPolicyEnrollment } from "../src/lib/ebay/businessPolicyEnrollment.ts";
 import {
   claimSellerSetupOperation,
   finishSellerSetupOperation,
@@ -28,6 +29,80 @@ function plan(overrides: Record<string, unknown> = {}) {
 }
 
 const suffix = getSellerSetupRequestHash({ environment: "SANDBOX", selected: {}, create: plan().create }).slice(0, 12);
+
+test("enrolls a registered seller and verifies enrollment after opt-in", async () => {
+  const calls: Array<{ url: string; method: string; body: string }> = [];
+  let enrollmentChecks = 0;
+  const fetcher: typeof fetch = async (input, init = {}) => {
+    const url = String(input);
+    const method = init.method ?? "GET";
+    const body = typeof init.body === "string" ? init.body : "";
+    calls.push({ url, method, body });
+    assert.equal(new Headers(init.headers).get("Authorization"), "Bearer production-token");
+    if (url.endsWith("/privilege")) return Response.json({ sellerRegistrationCompleted: true });
+    if (url.endsWith("/program/get_opted_in_programs")) {
+      enrollmentChecks += 1;
+      return Response.json({ programs: enrollmentChecks > 1 ? [{ programType: "SELLING_POLICY_MANAGEMENT" }] : [] });
+    }
+    if (url.endsWith("/program/opt_in")) return new Response(null, { status: 204 });
+    throw new Error(`Unexpected request: ${method} ${url}`);
+  };
+  assert.equal(await enableBusinessPolicyEnrollment("PRODUCTION", "production-token", fetcher), "enabled");
+  assert.equal(calls[2].method, "POST");
+  assert.equal(calls[2].body, JSON.stringify({ programType: "SELLING_POLICY_MANAGEMENT" }));
+  assert(calls.every(({ url }) => url.startsWith("https://api.ebay.com/")));
+});
+
+test("does not submit opt-in for an already enrolled seller", async () => {
+  const calls: string[] = [];
+  const fetcher: typeof fetch = async (input, init) => {
+    const url = String(input);
+    calls.push(url);
+    if (url.endsWith("/privilege")) return Response.json({ sellerRegistrationCompleted: true });
+    assert.equal(new Headers(init?.headers).get("Authorization"), "Bearer sandbox-token");
+    if (url.endsWith("/program/get_opted_in_programs")) return Response.json({ programs: ["SELLING_POLICY_MANAGEMENT"] });
+    throw new Error(`Unexpected request: ${url}`);
+  };
+  assert.equal(await enableBusinessPolicyEnrollment("SANDBOX", "sandbox-token", fetcher), "already-enabled");
+  assert(calls.every((url) => url.startsWith("https://api.sandbox.ebay.com/")));
+});
+
+test("blocks enrollment when seller registration is incomplete", async () => {
+  const calls: string[] = [];
+  const fetcher: typeof fetch = async (input) => {
+    const url = String(input);
+    calls.push(url);
+    return Response.json({ sellerRegistrationCompleted: false });
+  };
+  await assert.rejects(enableBusinessPolicyEnrollment("SANDBOX", "token", fetcher), /Complete eBay seller registration/);
+  assert.equal(calls.length, 1);
+});
+
+test("reports authorization failures and does not continue with enrollment", async () => {
+  const calls: string[] = [];
+  const fetcher: typeof fetch = async (input) => {
+    const url = String(input);
+    calls.push(url);
+    if (url.endsWith("/privilege")) return Response.json({ sellerRegistrationCompleted: true });
+    return new Response("{}", { status: 403 });
+  };
+  await assert.rejects(enableBusinessPolicyEnrollment("PRODUCTION", "token", fetcher), /authorization failed \(HTTP 403\)/);
+  assert.equal(calls.some((url) => url.endsWith("/program/opt_in")), false);
+});
+
+test("returns pending when eBay does not confirm enrollment after opt-in", async () => {
+  const calls: string[] = [];
+  const fetcher: typeof fetch = async (input) => {
+    const url = String(input);
+    calls.push(url);
+    if (url.endsWith("/privilege")) return Response.json({ sellerRegistrationCompleted: true });
+    if (url.endsWith("/program/get_opted_in_programs")) return Response.json({ programs: [] });
+    if (url.endsWith("/program/opt_in")) return new Response(null, { status: 204 });
+    throw new Error(`Unexpected request: ${url}`);
+  };
+  assert.equal(await enableBusinessPolicyEnrollment("SANDBOX", "token", fetcher), "pending");
+  assert.equal(calls.filter((url) => url.endsWith("/program/opt_in")).length, 1);
+});
 
 test("loads Production seller lists with the supplied user token and maps valid response entries", async () => {
   const originalFetch = globalThis.fetch;
@@ -65,14 +140,21 @@ test("reports a failed policy retrieval separately from a genuinely empty policy
     if (url.includes("/sell/inventory/v1/location")) return Response.json({ total: 0, locations: [] });
     if (url.endsWith("/privilege")) return Response.json({ sellerRegistrationCompleted: true });
     if (url.endsWith("/program/get_opted_in_programs")) return Response.json({ programs: [] });
-    if (url.includes("payment_policy?")) return new Response(JSON.stringify({ errors: [{ errorId: 123, message: "Permission denied" }] }), { status: 403 });
+    if (url.includes("payment_policy?")) return new Response(JSON.stringify({ errors: [
+      { errorId: 2403, domain: "API_ACCOUNT", message: "Invalid user", longMessage: "Seller is not eligible for this operation." },
+      { errorId: 20403, domain: "API_ACCOUNT", message: "Additional diagnostic", longMessage: "Example secondary detail." },
+    ] }), { status: 403 });
     if (url.includes("fulfillment_policy?")) return Response.json({ fulfillmentPolicies: [] });
     return Response.json({ returnPolicies: [] });
   }) as typeof fetch;
   try {
     const setup = await getEbaySellerSetupData("user-id", "PRODUCTION", "user-token");
     assert.equal(setup.readiness.errors.payment?.status, 403);
-    assert.deepEqual(setup.readiness.errors.payment?.errorCodes, [123]);
+    assert.deepEqual(setup.readiness.errors.payment?.errorCodes, [2403, 20403]);
+    assert.deepEqual(setup.readiness.errors.payment?.details, [
+      { errorId: 2403, domain: "API_ACCOUNT", message: "Invalid user", longMessage: "Seller is not eligible for this operation." },
+      { errorId: 20403, domain: "API_ACCOUNT", message: "Additional diagnostic", longMessage: "Example secondary detail." },
+    ]);
     assert.deepEqual(setup.readiness.missingPolicies, ["fulfillment", "return"]);
     assert.deepEqual(setup.policies.payment, []);
   } finally {

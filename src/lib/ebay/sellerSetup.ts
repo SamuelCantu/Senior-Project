@@ -27,13 +27,24 @@ export type EbaySellerApiError = {
   status: number;
   message: string;
   errorCodes: number[];
+  details: Array<{ errorId?: number; domain?: string; message?: string; longMessage?: string }>;
 };
 
 export class EbaySellerSetupError extends Error {
-  constructor(message: string, readonly category: EbaySellerApiError["category"], readonly status: number, readonly errorCodes: number[] = []) {
+  constructor(message: string, readonly category: EbaySellerApiError["category"], readonly status: number, readonly errorCodes: number[] = [], readonly details: EbaySellerApiError["details"] = []) {
     super(message);
     this.name = "EbaySellerSetupError";
   }
+
+}
+
+function sanitizedErrorText(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  return value
+    .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
+    .replace(/\b(access_token|refresh_token|client_secret|password)=([^&\s]+)/gi, "$1=[redacted]")
+    .replace(/[\r\n\t]+/g, " ")
+    .slice(0, 1000);
 }
 
 const API_BASE: Record<EbaySellerEnvironment, string> = {
@@ -45,15 +56,24 @@ async function readEbayError(response: Response, fallback: string): Promise<Ebay
   const text = await response.text();
   let message = fallback;
   const errorCodes: number[] = [];
+  const details: EbaySellerApiError["details"] = [];
   if (text) {
     try {
       const body: unknown = JSON.parse(text);
       if (body && typeof body === "object" && "errors" in body && Array.isArray(body.errors)) {
         for (const item of body.errors) {
           if (!item || typeof item !== "object") continue;
-          if ("errorId" in item && typeof item.errorId === "number") errorCodes.push(item.errorId);
-          if (message === fallback && "message" in item && typeof item.message === "string") {
-            message = item.message;
+          const record = item as Record<string, unknown>;
+          const detail = {
+            ...(typeof record.errorId === "number" ? { errorId: record.errorId } : {}),
+            ...(sanitizedErrorText(record.domain) ? { domain: sanitizedErrorText(record.domain) } : {}),
+            ...(sanitizedErrorText(record.message) ? { message: sanitizedErrorText(record.message) } : {}),
+            ...(sanitizedErrorText(record.longMessage) ? { longMessage: sanitizedErrorText(record.longMessage) } : {}),
+          };
+          details.push(detail);
+          if (detail.errorId !== undefined) errorCodes.push(detail.errorId);
+          if (message === fallback && detail.message) {
+            message = detail.message;
           }
         }
       }
@@ -62,7 +82,7 @@ async function readEbayError(response: Response, fallback: string): Promise<Ebay
     }
   }
   const category = response.status === 401 || response.status === 403 ? "authorization" : "api";
-  return new EbaySellerSetupError(message, category, response.status, errorCodes);
+  return new EbaySellerSetupError(message, category, response.status, errorCodes, details);
 }
 
 async function checkedJson<T>(response: Response, fallback: string): Promise<T> {
@@ -72,12 +92,12 @@ async function checkedJson<T>(response: Response, fallback: string): Promise<T> 
 
 function errorDetails(error: unknown): EbaySellerApiError {
   if (error instanceof EbaySellerSetupError) {
-    return { category: error.category, status: error.status, message: error.message, errorCodes: error.errorCodes };
+    return { category: error.category, status: error.status, message: error.message, errorCodes: error.errorCodes, details: error.details };
   }
   if (error instanceof ProductionEbayLocationError) {
-    return { category: error.status === 401 || error.status === 403 ? "authorization" : "api", status: error.status, message: error.message, errorCodes: error.errorCodes };
+    return { category: error.status === 401 || error.status === 403 ? "authorization" : "api", status: error.status, message: error.message, errorCodes: error.errorCodes, details: error.details };
   }
-  return { category: "api", status: 0, message: "Could not reach the eBay API. Try again.", errorCodes: [] };
+  return { category: "api", status: 0, message: "Could not reach the eBay API. Try again.", errorCodes: [], details: [] };
 }
 
 function hasProgram(programs: unknown): boolean {
@@ -196,9 +216,9 @@ export async function getEbaySellerSetupData(
       const property = kind === "fulfillment" ? "fulfillmentPolicies" : kind === "payment" ? "paymentPolicies" : "returnPolicies";
       const entries = policyEntries(policyData[kind], property);
       if (!entries) {
-        readiness.errors[kind] = { category: "api", status: result.value.status, message: `eBay returned an unexpected ${kind} policy response.`, errorCodes: [] };
+        readiness.errors[kind] = { category: "api", status: result.value.status, message: `eBay returned an unexpected ${kind} policy response.`, errorCodes: [], details: [] };
       } else if (entries.some((entry) => !isPolicyEntry(entry, idFieldFor(kind)))) {
-        readiness.errors[kind] = { category: "api", status: result.value.status, message: `eBay returned an invalid ${kind} policy entry.`, errorCodes: [] };
+        readiness.errors[kind] = { category: "api", status: result.value.status, message: `eBay returned an invalid ${kind} policy entry.`, errorCodes: [], details: [] };
       } else if (entries.length === 0) readiness.missingPolicies.push(kind);
     } catch (error) {
       readiness.errors[kind] = errorDetails(error);

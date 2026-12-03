@@ -4,30 +4,49 @@ export type ProductionEbayLocation = {
 };
 
 export class ProductionEbayLocationError extends Error {
-  constructor(message: string, readonly status: number, readonly errorCodes: number[] = []) {
+  constructor(message: string, readonly status: number, readonly errorCodes: number[] = [], readonly details: Array<{ errorId?: number; domain?: string; message?: string; longMessage?: string }> = []) {
     super(message);
     this.name = "ProductionEbayLocationError";
   }
+
+}
+
+function sanitizedErrorText(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  return value
+    .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
+    .replace(/\b(access_token|refresh_token|client_secret|password)=([^&\s]+)/gi, "$1=[redacted]")
+    .replace(/[\r\n\t]+/g, " ")
+    .slice(0, 1000);
 }
 
 async function locationError(response: Response): Promise<ProductionEbayLocationError> {
   let message = "Could not retrieve eBay inventory locations.";
   const errorCodes: number[] = [];
+  const details: Array<{ errorId?: number; domain?: string; message?: string; longMessage?: string }> = [];
   try {
     const body: unknown = await response.json();
     if (body && typeof body === "object" && "errors" in body && Array.isArray(body.errors)) {
       for (const item of body.errors) {
         if (!item || typeof item !== "object") continue;
-        if ("errorId" in item && typeof item.errorId === "number") errorCodes.push(item.errorId);
-        if (message === "Could not retrieve eBay inventory locations." && "message" in item && typeof item.message === "string") {
-          message = item.message;
+        const record = item as Record<string, unknown>;
+        const detail = {
+          ...(typeof record.errorId === "number" ? { errorId: record.errorId } : {}),
+          ...(sanitizedErrorText(record.domain) ? { domain: sanitizedErrorText(record.domain) } : {}),
+          ...(sanitizedErrorText(record.message) ? { message: sanitizedErrorText(record.message) } : {}),
+          ...(sanitizedErrorText(record.longMessage) ? { longMessage: sanitizedErrorText(record.longMessage) } : {}),
+        };
+        details.push(detail);
+        if (detail.errorId !== undefined) errorCodes.push(detail.errorId);
+        if (message === "Could not retrieve eBay inventory locations." && detail.message) {
+          message = detail.message;
         }
       }
     }
   } catch {
     // Keep the operation-specific message when eBay returns a non-JSON body.
   }
-  return new ProductionEbayLocationError(message, response.status, errorCodes);
+  return new ProductionEbayLocationError(message, response.status, errorCodes, details);
 }
 
 export async function getProductionEbayLocations(

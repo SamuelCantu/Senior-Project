@@ -238,6 +238,7 @@ export default function GenerateListingPage() {
   const [ebaySellerSetupError, setEbaySellerSetupError] = useState("");
   const [ebaySellerSetupFailures, setEbaySellerSetupFailures] = useState<Partial<Record<"privileges" | "programs" | "locations" | "payment" | "fulfillment" | "return", string>>>({});
   const [ebayMissingPolicies, setEbayMissingPolicies] = useState<Array<"payment" | "fulfillment" | "return">>([]);
+  const [ebayPolicyEnrollmentMissing, setEbayPolicyEnrollmentMissing] = useState(false);
   const [loadingEbayLocations, setLoadingEbayLocations] = useState(false);
 
   /*
@@ -1366,8 +1367,11 @@ export default function GenerateListingPage() {
             status: number;
             message: string;
             errorCodes: number[];
+            details: Array<{ errorId?: number; domain?: string; message?: string; longMessage?: string }>;
           }>>;
           missingPolicies?: Array<"payment" | "fulfillment" | "return">;
+          sellerRegistrationCompleted?: boolean | null;
+          sellingPolicyManagement?: boolean | null;
         };
       };
       if (!setupResponse.ok) throw new Error(setupData.error || "Could not load saved eBay seller defaults.");
@@ -1400,11 +1404,16 @@ export default function GenerateListingPage() {
       ));
       const missing = setupData.readiness?.missingPolicies ?? [];
       setEbayMissingPolicies(missing);
-      setEbaySellerSetupError([...errorMessages, ...missing.map((kind) => `No ${kind} policy exists; configure one in eBay Seller Hub.`)].join(" "));
+      const enrollmentGuidance = setupData.readiness?.sellingPolicyManagement === false
+        ? "Business Policies are not enabled. Enable them in Settings or on eBay before selecting policies."
+        : "";
+      setEbayPolicyEnrollmentMissing(setupData.readiness?.sellingPolicyManagement === false);
+      setEbaySellerSetupError([...errorMessages, ...missing.map((kind) => `No ${kind} policy exists; configure one in eBay Seller Hub.`), enrollmentGuidance].filter(Boolean).join(" "));
     } catch (setupError) {
       setEbayProductionLocations([]);
       setEbaySellerPolicies({ payment: [], fulfillment: [], return: [] });
       setEbayMissingPolicies([]);
+      setEbayPolicyEnrollmentMissing(false);
       setEbaySellerSetupFailures({ locations: "Could not retrieve inventory locations.", payment: "Could not retrieve policies.", fulfillment: "Could not retrieve policies.", return: "Could not retrieve policies." });
       setEbaySellerSetupError(setupError instanceof Error ? setupError.message : "Could not load eBay Seller Setup.");
     } finally {
@@ -3173,6 +3182,7 @@ export default function GenerateListingPage() {
                               </div>
                             </div>
                             {ebaySellerSetupError && <p role="status" className="text-sm text-amber-700 dark:text-amber-300">{ebaySellerSetupError} <a href="/settings" className="font-semibold underline">Open eBay Seller Setup</a>.</p>}
+                            {ebayPolicyEnrollmentMissing && <p className="text-sm text-amber-700 dark:text-amber-300">Enable Business Policies in <Link href="/settings" className="font-semibold underline">Settings</Link> or <a href="https://www.ebay.com/bp/manage" target="_blank" rel="noopener noreferrer" className="font-semibold underline">on eBay</a>. eBay enrollment must be confirmed before policies can be loaded.</p>}
                             {loadingEbayLocations ? (
                               <p className="text-sm text-gray-600">Loading eBay Production inventory locations...</p>
                             ) : ebayProductionLocations.length > 0 ? (
