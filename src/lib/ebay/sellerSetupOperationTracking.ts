@@ -26,8 +26,12 @@ export function getSellerSetupRequestHash(value: unknown): string {
   return createHash("sha256").update(stableJson(value)).digest("hex");
 }
 
-export function getSellerConnectionFingerprint(accountId: string, connectedAt: string, verifiedSellerId: string): string {
-  return createHash("sha256").update(`${accountId}\0${connectedAt}\0${verifiedSellerId}`).digest("hex");
+export function getSellerConnectionFingerprint(accountId: string, connectedAt: string): string {
+  return createHash("sha256").update(`${accountId}\0${connectedAt}`).digest("hex");
+}
+
+export function getVerifiedSellerAccountId(verifiedSellerId: string): string {
+  return createHash("sha256").update(verifiedSellerId.trim().toLowerCase()).digest("hex");
 }
 
 export async function claimSellerSetupOperation(
@@ -36,17 +40,20 @@ export async function claimSellerSetupOperation(
     userId: string;
     environment: string;
     sellerAccountId: string;
+    connectionFingerprint: string;
     operationKey: string;
     requestHash: string;
+    leaseSeconds?: number;
   },
 ): Promise<OperationClaim> {
   const { data, error } = await client.rpc("claim_ebay_seller_setup_operation", {
     p_user_id: input.userId,
     p_environment: input.environment,
     p_seller_account_id: input.sellerAccountId,
+    p_connection_fingerprint: input.connectionFingerprint,
     p_operation_key: input.operationKey,
     p_request_hash: input.requestHash,
-    p_lease_seconds: 600,
+    p_lease_seconds: input.leaseSeconds ?? 600,
   });
   if (error) throw new Error(`Could not claim eBay setup operation: ${error.message}`);
   const row = Array.isArray(data) ? data[0] : null;
@@ -68,6 +75,7 @@ export async function finishSellerSetupOperation(
     userId: string;
     environment: string;
     sellerAccountId: string;
+    connectionFingerprint: string;
     operationKey: string;
     requestHash: string;
     leaseGeneration: number;
@@ -79,6 +87,7 @@ export async function finishSellerSetupOperation(
     p_user_id: input.userId,
     p_environment: input.environment,
     p_seller_account_id: input.sellerAccountId,
+    p_connection_fingerprint: input.connectionFingerprint,
     p_operation_key: input.operationKey,
     p_request_hash: input.requestHash,
     p_lease_generation: input.leaseGeneration,

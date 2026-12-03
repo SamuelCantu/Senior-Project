@@ -139,11 +139,46 @@ async function apiJson<T>(fetcher: typeof fetch, token: string, url: string, met
   return await response.json() as T;
 }
 
-type PolicyEntry = { fulfillmentPolicyId?: string; paymentPolicyId?: string; returnPolicyId?: string; name?: string };
+type PolicyEntry = Record<string, unknown> & { fulfillmentPolicyId?: string; paymentPolicyId?: string; returnPolicyId?: string; name?: string };
 type PolicyList = { fulfillmentPolicies?: PolicyEntry[]; paymentPolicies?: PolicyEntry[]; returnPolicies?: PolicyEntry[] };
+type PolicyCreateConfig = NonNullable<SellerSetupPlan["create"]["fulfillment"]>
+  | NonNullable<SellerSetupPlan["create"]["payment"]>
+  | NonNullable<SellerSetupPlan["create"]["returns"]>;
 
 function policyList(data: PolicyList, kind: EbayPolicyKind) {
   return kind === "fulfillment" ? data.fulfillmentPolicies ?? [] : kind === "payment" ? data.paymentPolicies ?? [] : data.returnPolicies ?? [];
+}
+
+function policyMatches(entry: PolicyEntry, kind: EbayPolicyKind, config: PolicyCreateConfig, name: string, expectedCarrier?: string): boolean {
+  if (entry.name !== name || entry.marketplaceId !== MARKETPLACE) return false;
+  const categories = entry.categoryTypes;
+  if (!Array.isArray(categories) || !categories.some((category) => category && typeof category === "object" && "name" in category && category.name === CATEGORY)) return false;
+  if (kind === "fulfillment" && "serviceCode" in config) {
+    const details = config;
+    const handlingTime = entry.handlingTime as { value?: number; unit?: string } | undefined;
+    const options = entry.shippingOptions;
+    if (!Array.isArray(options)) return false;
+    const domestic = options.find((option) => option && typeof option === "object" && "optionType" in option && option.optionType === "DOMESTIC") as { costType?: string; shippingServices?: unknown[] } | undefined;
+    const service = domestic?.shippingServices?.[0] as { shippingCarrierCode?: string; shippingServiceCode?: string; freeShipping?: boolean; buyerResponsibleForShipping?: boolean; shippingCost?: { value?: string; currency?: string } } | undefined;
+    return domestic?.costType === "FLAT_RATE"
+      && handlingTime?.value === details.handlingDays
+      && handlingTime.unit === "DAY"
+      && (!expectedCarrier || service?.shippingCarrierCode === expectedCarrier)
+      && service?.shippingServiceCode === details.serviceCode
+      && service.freeShipping === details.freeShipping
+      && service.buyerResponsibleForShipping === !details.freeShipping
+      && (details.freeShipping || (service.shippingCost?.value === details.shippingCost && service.shippingCost?.currency === "USD"));
+  }
+  if (kind === "payment" && "immediatePay" in config) {
+    return entry.immediatePay === config.immediatePay;
+  }
+  if (kind === "return" && "accepted" in config) {
+    const details = config;
+    const period = entry.returnPeriod as { value?: number; unit?: string } | undefined;
+    return entry.returnsAccepted === details.accepted
+      && (!details.accepted || period?.value === details.returnDays && period.unit === "DAY" && entry.returnShippingCostPayer === details.payer && entry.refundMethod === "MONEY_BACK");
+  }
+  return false;
 }
 
 export async function runSellerSetupMutation(
@@ -160,7 +195,7 @@ export async function runSellerSetupMutation(
     .slice(0, 12);
   const result: SellerSetupMutationResult = { selected: { ...plan.selected }, created: [], operationKey: plan.operationKey };
 
-  const shippingServices = plan.create.fulfillment && !options.reconcileOnly
+  const shippingServices = plan.create.fulfillment
     ? await getDomesticShippingServices(token, plan.environment, fetcher)
     : [];
 
@@ -168,14 +203,9 @@ export async function runSellerSetupMutation(
   if (privileges.sellerRegistrationCompleted !== true) throw new Error("Complete eBay seller registration in Seller Hub before configuring policies.");
   const enrollment = await apiJson<{ programs?: Array<{ programType?: string }> }>(fetcher, token, `${api}/program/get_opted_in_programs`);
   const optedIn = enrollment.programs?.some((program) => program.programType === "SELLING_POLICY_MANAGEMENT") ?? false;
-  if (!optedIn && !options.reconcileOnly) {
-    await apiJson(fetcher, token, `${api}/program/opt_in`, "POST", { programType: "SELLING_POLICY_MANAGEMENT" });
-    const verified = await apiJson<{ programs?: Array<{ programType?: string }> }>(fetcher, token, `${api}/program/get_opted_in_programs`);
-    if (!verified.programs?.some((program) => program.programType === "SELLING_POLICY_MANAGEMENT")) throw new Error("eBay enrollment was submitted but is not yet active. Refresh readiness before retrying.");
-  }
-  if (!optedIn && options.reconcileOnly) {
-    throw new Error("Recovery is required: seller enrollment is not active, so the uncertain prior operation cannot be reconciled safely.");
-  }
+  if (!optedIn) throw new Error(options.reconcileOnly
+    ? "Recovery is required: Business Policies enrollment is not active, so the uncertain prior operation cannot be reconciled safely."
+    : "Enable Business Policies before creating seller configurations.");
 
   for (const kind of ["fulfillment", "payment", "return"] as const) {
     const existingId = plan.selected[kind];
@@ -195,6 +225,12 @@ export async function runSellerSetupMutation(
     if (!config) continue;
     const name = `${config.name.trim().slice(0, 46)}-${suffix}`;
     const recovered = entries.find((entry) => entry.name === name);
+    const shippingConfig = kind === "fulfillment" && "serviceCode" in config ? config : undefined;
+    const expectedService = shippingConfig ? shippingServices.find((service) => service.serviceCode === shippingConfig.serviceCode) : undefined;
+    if (shippingConfig && !expectedService) throw new Error("The selected shipping service is not a supported domestic flat-rate service. Refresh the available services and choose another.");
+    if (recovered && !policyMatches(recovered, kind, config, name, expectedService?.carrierCode)) {
+      throw new Error(`A policy named ${name} already exists with different settings. No existing policy was changed; review it in eBay before continuing.`);
+    }
     let id = recovered?.[idField];
     if (options.reconcileOnly && !id) throw new Error(`Recovery is required: eBay does not currently expose the uncertain ${kind} policy. Do not retry creation automatically; contact support or verify the policy in eBay Seller Hub.`);
     if (!id) {
@@ -213,26 +249,24 @@ export async function runSellerSetupMutation(
         const returns = config as NonNullable<typeof plan.create.returns>;
         payload = { name, marketplaceId: MARKETPLACE, categoryTypes: [{ name: CATEGORY, default: false }], returnsAccepted: returns.accepted, ...(returns.accepted ? { returnPeriod: { value: returns.returnDays, unit: "DAY" }, returnShippingCostPayer: returns.payer, refundMethod: "MONEY_BACK" } : {}) };
       }
+      let createError: unknown;
       try {
-        try {
-          const created = await apiJson<Record<string, unknown>>(fetcher, token, `${api}/${kind}_policy`, "POST", payload);
-          const idValue = created[idField];
-          if (typeof idValue === "string" && idValue) id = idValue;
-        } catch (error) {
-          const reconciled = await apiJson<PolicyList>(fetcher, token, path);
-          id = policyList(reconciled, kind).find((entry) => entry.name === name)?.[idField];
-          if (!id) throw error;
-        }
+        await apiJson<Record<string, unknown>>(fetcher, token, `${api}/${kind}_policy`, "POST", payload);
       } catch (error) {
-        const reconciled = await apiJson<PolicyList>(fetcher, token, path);
-        id = policyList(reconciled, kind).find((entry) => entry.name === name)?.[idField];
-        if (!id) throw error;
+        createError = error;
       }
+      const reconciled = await apiJson<PolicyList>(fetcher, token, path);
+      const matching = policyList(reconciled, kind).find((entry) => entry.name === name);
+      if (matching && !policyMatches(matching, kind, config, name, expectedService?.carrierCode)) {
+        throw new Error(`eBay returned a policy named ${name} whose contents do not match the reviewed settings. No existing policy was changed.`);
+      }
+      id = matching?.[idField];
+      if (!id && createError) throw createError;
     }
-    if (!id) {
-      const verify = await apiJson<PolicyList>(fetcher, token, path);
-      id = policyList(verify, kind).find((entry) => entry.name === name)?.[idField];
-    }
+    const verify = await apiJson<PolicyList>(fetcher, token, path);
+    const verifiedPolicy = policyList(verify, kind).find((entry) => entry[idField] === id);
+    if (verifiedPolicy && !policyMatches(verifiedPolicy, kind, config, name, expectedService?.carrierCode)) throw new Error(`The ${kind} policy returned by eBay could not be verified against the reviewed settings.`);
+    if (!verifiedPolicy) id = undefined;
     if (typeof id !== "string" || !id) throw new Error(`eBay may have accepted the ${kind} policy, but its ID could not be verified. Refresh the policy list before retrying.`);
     result.selected[kind] = id;
     if (!recovered) result.created.push(kind);
@@ -265,7 +299,7 @@ export async function runSellerSetupMutation(
     };
     if (existing.status === 404) {
       if (options.reconcileOnly) throw new Error("Recovery is required: eBay does not expose the uncertain inventory location. Do not retry creation automatically; verify the location in eBay Seller Hub.");
-      const response = await fetcher(locationUrl, { method: "PUT", headers: { ...locationHeaders, "Content-Type": "application/json" }, body: JSON.stringify({ location: { name: loc.name.trim(), locationTypes: ["WAREHOUSE"], address } }), cache: "no-store" });
+      const response = await fetcher(locationUrl, { method: "PUT", headers: { ...locationHeaders, "Content-Type": "application/json" }, body: JSON.stringify({ location: { name: loc.name.trim(), locationTypes: ["WAREHOUSE"], address }, merchantLocationStatus: "ENABLED" }), cache: "no-store" });
       if (!response.ok && response.status !== 409) {
         const reconciled = await fetcher(locationUrl, { headers: locationHeaders, cache: "no-store" });
         if (!await matchesLocation(reconciled)) throw new Error(`eBay inventory location creation failed or is ambiguous (HTTP ${response.status}). Refresh locations before retrying.`);

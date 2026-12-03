@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import AuthNav from "@/components/AuthNav";
@@ -50,14 +50,23 @@ type SellerPolicy = { id: string; name: string };
 type SellerLocation = { merchantLocationKey: string; name: string };
 type SellerSetupSelection = Partial<Record<SellerPolicyKind | "merchantLocationKey", string>>;
 type SellerShippingService = { carrierCode: string; serviceCode: string; description: string };
+type SellerSetupMode = Record<SellerPolicyKind | "merchantLocationKey", "existing" | "create">;
+type SellerSetupDraft = {
+  fulfillmentName: string; serviceCode: string; freeShipping: boolean; shippingCost: string; handlingDays: number;
+  paymentName: string; immediatePay: boolean;
+  returnName: string; accepted: boolean; returnDays: 30 | 60; payer: "BUYER" | "SELLER";
+  locationName: string; postalCode: string; city: string; stateOrProvince: string;
+};
 type SellerSetupResponse = {
   environment: SellerEnvironment;
   marketplaceId: string;
   connected: boolean;
+  productionMutationsEnabled: boolean;
   locations: SellerLocation[];
   policies: Record<SellerPolicyKind, SellerPolicy[]>;
   selected: SellerSetupSelection;
   shippingServices: SellerShippingService[];
+  shippingServicesError?: string;
   readiness: {
     scopes: { account: boolean; inventory: boolean };
     sellerRegistrationCompleted: boolean | null;
@@ -114,6 +123,11 @@ export default function SettingsPage() {
   const [sellerSetupMessage, setSellerSetupMessage] = useState("");
   const [enablingBusinessPolicies, setEnablingBusinessPolicies] = useState(false);
   const [businessPolicyEnrollmentPending, setBusinessPolicyEnrollmentPending] = useState(false);
+  const [sellerSetupMode, setSellerSetupMode] = useState<SellerSetupMode>({ fulfillment: "existing", payment: "existing", return: "existing", merchantLocationKey: "existing" });
+  const [sellerSetupDraft, setSellerSetupDraft] = useState<SellerSetupDraft>({ fulfillmentName: "ListNexus shipping", serviceCode: "", freeShipping: true, shippingCost: "", handlingDays: 1, paymentName: "ListNexus payment", immediatePay: false, returnName: "ListNexus returns", accepted: true, returnDays: 30, payer: "BUYER", locationName: "ListNexus warehouse", postalCode: "", city: "", stateOrProvince: "" });
+  const [sellerSetupReview, setSellerSetupReview] = useState(false);
+  const [sellerSetupConsent, setSellerSetupConsent] = useState(false);
+  const sellerOperationRef = useRef<{ fingerprint: string; key: string } | null>(null);
 
   const refreshEbayStatus = useCallback(async () => {
     try {
@@ -162,6 +176,12 @@ export default function SettingsPage() {
         if (selected && available.some((policy) => policy.id === selected)) selection[kind] = selected;
         else if (available.length === 1) selection[kind] = available[0].id;
       }
+      setSellerSetupMode({
+        fulfillment: payload.policies.fulfillment.length > 0 ? "existing" : "create",
+        payment: payload.policies.payment.length > 0 ? "existing" : "create",
+        return: payload.policies.return.length > 0 ? "existing" : "create",
+        merchantLocationKey: payload.locations.length > 0 ? "existing" : "create",
+      });
       setSellerSelection(selection);
       return payload;
     } catch (error) {
@@ -195,6 +215,45 @@ export default function SettingsPage() {
       setSellerSetupError(error instanceof Error ? error.message : "Could not save eBay seller defaults.");
     } finally {
       setSellerSetupSaving(false);
+    }
+  }
+
+  function buildSellerSetupPlan(operationKey: string) {
+      const selected: SellerSetupSelection = {};
+      if (sellerSetupMode.fulfillment === "existing" && sellerSelection.fulfillment) selected.fulfillment = sellerSelection.fulfillment;
+      if (sellerSetupMode.payment === "existing" && sellerSelection.payment) selected.payment = sellerSelection.payment;
+      if (sellerSetupMode.return === "existing" && sellerSelection.return) selected.return = sellerSelection.return;
+      if (sellerSetupMode.merchantLocationKey === "existing" && sellerSelection.merchantLocationKey) selected.merchantLocationKey = sellerSelection.merchantLocationKey;
+      const draft = sellerSetupDraft;
+      const create = {
+        ...(sellerSetupMode.fulfillment === "create" ? { fulfillment: { name: draft.fulfillmentName, serviceCode: draft.serviceCode, freeShipping: draft.freeShipping, ...(draft.freeShipping ? {} : { shippingCost: draft.shippingCost }), handlingDays: Number(draft.handlingDays) } } : {}),
+        ...(sellerSetupMode.payment === "create" ? { payment: { name: draft.paymentName, immediatePay: draft.immediatePay } } : {}),
+        ...(sellerSetupMode.return === "create" ? { returns: { name: draft.returnName, accepted: draft.accepted, returnDays: draft.returnDays, ...(draft.accepted ? { payer: draft.payer } : {}) } } : {}),
+        ...(sellerSetupMode.merchantLocationKey === "create" ? { location: { name: draft.locationName, country: "US" as const, ...(draft.postalCode.trim() ? { postalCode: draft.postalCode.trim() } : { city: draft.city.trim(), stateOrProvince: draft.stateOrProvince.trim() }) } } : {}),
+      };
+      const fingerprint = JSON.stringify({ environment: sellerEnvironment, selected, create });
+      if (sellerOperationRef.current?.fingerprint !== fingerprint) sellerOperationRef.current = { fingerprint, key: crypto.randomUUID() };
+      return { environment: sellerEnvironment, operationKey: operationKey || sellerOperationRef.current.key, consent: true, selected, create };
+    }
+
+  async function handleCreateSellerSetup() {
+      if (!sellerSetupConsent || sellerSetupSaving) return;
+      setSellerSetupSaving(true);
+      setSellerSetupError("");
+      setSellerSetupMessage("");
+      try {
+        const response = await fetch("/api/ebay/seller-setup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(buildSellerSetupPlan("")) });
+        const payload = await response.json() as { error?: string; selected?: SellerSetupSelection; created?: string[]; operationKey?: string };
+        if (!response.ok) throw new Error(payload.error || "Could not complete eBay seller setup.");
+        setSellerSetupMessage("eBay confirmed the setup. Refreshing the verified configurations.");
+        const refreshed = await loadSellerSetup(sellerEnvironment);
+        if (refreshed) setSellerSetupMessage("eBay configurations were verified and saved as your seller defaults.");
+        setSellerSetupReview(false);
+        setSellerSetupConsent(false);
+      } catch (error) {
+        setSellerSetupError(error instanceof Error ? error.message : "Could not complete eBay seller setup.");
+      } finally {
+        setSellerSetupSaving(false);
     }
   }
 
@@ -649,8 +708,8 @@ export default function SettingsPage() {
               {sellerSetup && (
                 <>
                   <div className="mt-4 rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">
-                    <h4 className="font-semibold">eBay policy and location creation is paused</h4>
-                    <p className="mt-1">Creation is disabled in Sandbox and Production until the reviewed migration and Sandbox validation are complete. Existing policies and locations can still be selected and saved below.</p>
+                    <h4 className="font-semibold">Create or reuse seller configurations</h4>
+                    <p className="mt-1">Creation forms are available for review. Production submission is restricted to authorized pilot accounts. Sandbox submission remains server-gated until operation tracking and Sandbox validation are enabled. Existing configurations can still be selected and saved.</p>
                   </div>
                   <div className="mt-4 rounded-lg border p-4 dark:border-gray-700">
                     <h4 className="font-semibold">Account readiness</h4>
@@ -669,7 +728,8 @@ export default function SettingsPage() {
                   <div className="mt-4 space-y-4">
                     <div>
                       <label htmlFor="seller-location" className="mb-1 block text-sm font-medium">Ship-from inventory location</label>
-                      <select
+                      <div className="mb-2 flex gap-4 text-sm"><label><input type="radio" name="location-mode" checked={sellerSetupMode.merchantLocationKey === "existing"} onChange={() => setSellerSetupMode((mode) => ({ ...mode, merchantLocationKey: "existing" }))} /> Use existing</label><label><input type="radio" name="location-mode" checked={sellerSetupMode.merchantLocationKey === "create"} onChange={() => setSellerSetupMode((mode) => ({ ...mode, merchantLocationKey: "create" }))} /> Create new</label></div>
+                      {sellerSetupMode.merchantLocationKey === "existing" ? <select
                         id="seller-location"
                         value={sellerSelection.merchantLocationKey ?? ""}
                         onChange={(event) => setSellerSelection((current) => ({ ...current, merchantLocationKey: event.target.value }))}
@@ -679,17 +739,24 @@ export default function SettingsPage() {
                         {sellerSetup.locations.map((location) => (
                           <option key={location.merchantLocationKey} value={location.merchantLocationKey}>{location.name}</option>
                         ))}
-                      </select>
+                      </select> : <div className="grid gap-2 sm:grid-cols-2">
+                        <label className="text-sm">Location name<input value={sellerSetupDraft.locationName} onChange={(event) => setSellerSetupDraft((draft) => ({ ...draft, locationName: event.target.value }))} className="mt-1 w-full rounded-lg border px-3 py-2 dark:border-gray-600 dark:bg-gray-800" /></label>
+                        <label className="text-sm">US postal code (or enter city and state below)<input value={sellerSetupDraft.postalCode} onChange={(event) => setSellerSetupDraft((draft) => ({ ...draft, postalCode: event.target.value }))} className="mt-1 w-full rounded-lg border px-3 py-2 dark:border-gray-600 dark:bg-gray-800" /></label>
+                        {!sellerSetupDraft.postalCode.trim() && <><label className="text-sm">City<input value={sellerSetupDraft.city} onChange={(event) => setSellerSetupDraft((draft) => ({ ...draft, city: event.target.value }))} className="mt-1 w-full rounded-lg border px-3 py-2 dark:border-gray-600 dark:bg-gray-800" /></label><label className="text-sm">State / province<input value={sellerSetupDraft.stateOrProvince} onChange={(event) => setSellerSetupDraft((draft) => ({ ...draft, stateOrProvince: event.target.value }))} className="mt-1 w-full rounded-lg border px-3 py-2 dark:border-gray-600 dark:bg-gray-800" /></label></>}
+                      </div>}
+                      {sellerSetup.shippingServicesError && <p role="alert" className="mt-2 text-xs text-red-600 dark:text-red-400">{sellerSetup.shippingServicesError}</p>}
                       {sellerSetup.readiness.errors.locations && <p role="alert" className="mt-1 text-xs text-red-600 dark:text-red-400">Request failed (HTTP {sellerSetup.readiness.errors.locations.status}{sellerSetup.readiness.errors.locations.errorCodes.length ? `; eBay error code${sellerSetup.readiness.errors.locations.errorCodes.length === 1 ? "" : "s"} ${sellerSetup.readiness.errors.locations.errorCodes.join(", ")}` : ""}): {sellerSetup.readiness.errors.locations.message}. {sellerSetup.readiness.errors.locations.category === "authorization" ? "Reconnect eBay to renew access." : "Use Refresh eBay lists to retry."}</p>}
                       {!sellerSetup.readiness.errors.locations && sellerSetup.locations.length === 0 && <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">No enabled location is available. Create a shipping origin in <a href="https://www.ebay.com/sh/ovw" target="_blank" rel="noopener noreferrer" className="font-semibold underline">eBay Seller Hub</a>, then refresh the list.</p>}
                     </div>
 
                     {(["fulfillment", "payment", "return"] as const).map((kind) => {
                       const label = kind === "fulfillment" ? "Default shipping / fulfillment policy" : `${kind[0].toUpperCase()}${kind.slice(1)} policy`;
+                      const mode = sellerSetupMode[kind];
                       return (
                         <div key={kind}>
                           <label htmlFor={`seller-policy-${kind}`} className="mb-1 block text-sm font-medium">{label}</label>
-                          <select
+                          <div className="mb-2 flex gap-4 text-sm"><label><input type="radio" name={`${kind}-mode`} checked={mode === "existing"} onChange={() => setSellerSetupMode((current) => ({ ...current, [kind]: "existing" }))} /> Use existing</label><label><input type="radio" name={`${kind}-mode`} checked={mode === "create"} onChange={() => setSellerSetupMode((current) => ({ ...current, [kind]: "create" }))} /> Create new</label></div>
+                          {mode === "existing" ? <select
                             id={`seller-policy-${kind}`}
                             value={sellerSelection[kind] ?? ""}
                             onChange={(event) => setSellerSelection((current) => ({ ...current, [kind]: event.target.value }))}
@@ -697,12 +764,30 @@ export default function SettingsPage() {
                           >
                             <option value="">Select a policy</option>
                             {sellerSetup.policies[kind].map((policy) => <option key={policy.id} value={policy.id}>{policy.name}</option>)}
-                          </select>
+                          </select> : kind === "fulfillment" ? <div className="grid gap-2 sm:grid-cols-2"><label className="text-sm">Policy name<input value={sellerSetupDraft.fulfillmentName} onChange={(event) => setSellerSetupDraft((draft) => ({ ...draft, fulfillmentName: event.target.value }))} className="mt-1 w-full rounded-lg border px-3 py-2 dark:border-gray-600 dark:bg-gray-800" /></label><label className="text-sm">Shipping service<select value={sellerSetupDraft.serviceCode} onChange={(event) => setSellerSetupDraft((draft) => ({ ...draft, serviceCode: event.target.value }))} className="mt-1 w-full rounded-lg border px-3 py-2 dark:border-gray-600 dark:bg-gray-800"><option value="">Select an eBay-supported service</option>{sellerSetup.shippingServices.map((service) => <option key={`${service.carrierCode}-${service.serviceCode}`} value={service.serviceCode}>{service.carrierCode} — {service.description}</option>)}</select></label><label className="text-sm">Shipping method<select value={sellerSetupDraft.freeShipping ? "free" : "paid"} onChange={(event) => setSellerSetupDraft((draft) => ({ ...draft, freeShipping: event.target.value === "free" }))} className="mt-1 w-full rounded-lg border px-3 py-2 dark:border-gray-600 dark:bg-gray-800"><option value="free">Free shipping</option><option value="paid">Customer pays flat rate</option></select></label>{!sellerSetupDraft.freeShipping && <label className="text-sm">Shipping cost (USD)<input type="number" min="0.01" step="0.01" value={sellerSetupDraft.shippingCost} onChange={(event) => setSellerSetupDraft((draft) => ({ ...draft, shippingCost: event.target.value }))} className="mt-1 w-full rounded-lg border px-3 py-2 dark:border-gray-600 dark:bg-gray-800" /></label>}<label className="text-sm">Handling time (days)<input type="number" min="0" max="30" step="1" value={sellerSetupDraft.handlingDays} onChange={(event) => setSellerSetupDraft((draft) => ({ ...draft, handlingDays: Number(event.target.value) }))} className="mt-1 w-full rounded-lg border px-3 py-2 dark:border-gray-600 dark:bg-gray-800" /></label></div> : kind === "payment" ? <div className="grid gap-2 sm:grid-cols-2"><label className="text-sm">Policy name<input value={sellerSetupDraft.paymentName} onChange={(event) => setSellerSetupDraft((draft) => ({ ...draft, paymentName: event.target.value }))} className="mt-1 w-full rounded-lg border px-3 py-2 dark:border-gray-600 dark:bg-gray-800" /></label><label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={sellerSetupDraft.immediatePay} onChange={(event) => setSellerSetupDraft((draft) => ({ ...draft, immediatePay: event.target.checked }))} /> Require immediate payment when supported</label><p className="text-xs text-gray-500 dark:text-gray-400 sm:col-span-2">Payment processing is handled by eBay. Do not enter payment or banking details here.</p></div> : <div className="grid gap-2 sm:grid-cols-2"><label className="text-sm">Policy name<input value={sellerSetupDraft.returnName} onChange={(event) => setSellerSetupDraft((draft) => ({ ...draft, returnName: event.target.value }))} className="mt-1 w-full rounded-lg border px-3 py-2 dark:border-gray-600 dark:bg-gray-800" /></label><label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={sellerSetupDraft.accepted} onChange={(event) => setSellerSetupDraft((draft) => ({ ...draft, accepted: event.target.checked }))} /> Accept voluntary returns</label>{sellerSetupDraft.accepted && <><label className="text-sm">Return period<select value={sellerSetupDraft.returnDays} onChange={(event) => setSellerSetupDraft((draft) => ({ ...draft, returnDays: Number(event.target.value) as 30 | 60 }))} className="mt-1 w-full rounded-lg border px-3 py-2 dark:border-gray-600 dark:bg-gray-800"><option value={30}>30 days</option><option value={60}>60 days</option></select></label><label className="text-sm">Return shipping paid by<select value={sellerSetupDraft.payer} onChange={(event) => setSellerSetupDraft((draft) => ({ ...draft, payer: event.target.value as "BUYER" | "SELLER" }))} className="mt-1 w-full rounded-lg border px-3 py-2 dark:border-gray-600 dark:bg-gray-800"><option value="BUYER">Buyer</option><option value="SELLER">Seller</option></select></label></>}</div>}
                           {sellerSetup.readiness.errors[kind] && <p role="alert" className="mt-1 text-xs text-red-600 dark:text-red-400">Request failed (HTTP {sellerSetup.readiness.errors[kind]?.status}{sellerSetup.readiness.errors[kind]?.errorCodes.length ? `; eBay error code${sellerSetup.readiness.errors[kind]?.errorCodes.length === 1 ? "" : "s"} ${sellerSetup.readiness.errors[kind]?.errorCodes.join(", ")}` : ""}): {sellerSetup.readiness.errors[kind]?.message}. {sellerSetup.readiness.errors[kind]?.category === "authorization" ? "Reconnect eBay to renew access." : "Use Refresh eBay lists to retry."}</p>}
                           {!sellerSetup.readiness.errors[kind] && sellerSetup.readiness.missingPolicies.includes(kind) && sellerSetup.policies[kind].length === 0 && <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">No {kind} policy exists. Create one in <a href="https://www.ebay.com/sh/ovw" target="_blank" rel="noopener noreferrer" className="font-semibold underline">eBay Seller Hub</a>, then refresh the list.</p>}
                         </div>
                       );
                     })}
+                  </div>
+
+                  <div className="mt-5 rounded-lg border p-4 dark:border-gray-700">
+                    <h4 className="font-semibold">Review &amp; create my policies</h4>
+                    <p className="mt-1 text-sm text-gray-600 dark:text-gray-400">Review all selected and proposed settings before any request is submitted. Existing configurations are reused and never overwritten.</p>
+                    {!sellerSetupReview ? <button type="button" onClick={() => { setSellerSetupConsent(false); setSellerSetupReview(true); }} disabled={sellerSetupLoading || sellerSetupSaving} className="mt-3 rounded-lg border px-4 py-2 text-sm font-semibold hover:bg-gray-50 disabled:opacity-50 dark:border-gray-600 dark:hover:bg-gray-800">Review setup</button> : <>
+                      <ul className="mt-3 space-y-1 text-sm">
+                        <li>Shipping: {sellerSetupMode.fulfillment === "existing" ? sellerSetup.policies.fulfillment.find((policy) => policy.id === sellerSelection.fulfillment)?.name ?? "Select an existing policy" : `${sellerSetupDraft.fulfillmentName}; ${sellerSetupDraft.freeShipping ? "free" : `USD ${sellerSetupDraft.shippingCost}`}; ${sellerSetup.shippingServices.find((service) => service.serviceCode === sellerSetupDraft.serviceCode)?.description ?? "select a supported service"}; ${sellerSetupDraft.handlingDays} handling days`}</li>
+                        <li>Payment: {sellerSetupMode.payment === "existing" ? sellerSetup.policies.payment.find((policy) => policy.id === sellerSelection.payment)?.name ?? "Select an existing policy" : `${sellerSetupDraft.paymentName}; immediate payment ${sellerSetupDraft.immediatePay ? "required when supported" : "not required"}; payments handled through eBay`}</li>
+                        <li>Returns: {sellerSetupMode.return === "existing" ? sellerSetup.policies.return.find((policy) => policy.id === sellerSelection.return)?.name ?? "Select an existing policy" : `${sellerSetupDraft.returnName}; ${sellerSetupDraft.accepted ? `${sellerSetupDraft.returnDays} days, shipping paid by ${sellerSetupDraft.payer.toLowerCase()}` : "voluntary returns not accepted"}`}</li>
+                        <li>Location: {sellerSetupMode.merchantLocationKey === "existing" ? sellerSetup.locations.find((location) => location.merchantLocationKey === sellerSelection.merchantLocationKey)?.name ?? "Select an enabled location" : `${sellerSetupDraft.locationName}; ${sellerSetupDraft.postalCode.trim() || `${sellerSetupDraft.city}, ${sellerSetupDraft.stateOrProvince}`} (US)`}</li>
+                      </ul>
+                      {sellerEnvironment === "SANDBOX" && sellerSetup.readiness.sellerRegistrationCompleted !== true && <p role="alert" className="mt-2 text-sm text-amber-700 dark:text-amber-300">eBay has not confirmed completed seller registration. Setup submission will be blocked until registration is confirmed; complete required account steps in Seller Hub.</p>}
+                      {sellerEnvironment === "SANDBOX" && sellerSetup.readiness.sellingPolicyManagement !== true && <p role="alert" className="mt-2 text-sm text-amber-700 dark:text-amber-300">Business Policies enrollment must be confirmed before policy creation. Enable enrollment above, then refresh.</p>}
+                      <label className="mt-3 flex items-start gap-2 text-sm"><input type="checkbox" checked={sellerSetupConsent} onChange={(event) => setSellerSetupConsent(event.target.checked)} /><span>I authorize ListNexus to create only the new {sellerEnvironment === "PRODUCTION" ? "Production" : "Sandbox"} configurations shown above. I understand no existing policy will be changed.</span></label>
+                      <div className="mt-3 flex flex-wrap gap-3"><button type="button" onClick={() => void handleCreateSellerSetup()} disabled={!sellerSetupConsent || sellerSetupSaving || (sellerEnvironment === "PRODUCTION" && !sellerSetup.productionMutationsEnabled)} className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{sellerSetupSaving ? "Verifying setup..." : `Confirm & create ${sellerEnvironment === "PRODUCTION" ? "Production" : "Sandbox"} setup`}</button><button type="button" onClick={() => { setSellerSetupReview(false); setSellerSetupConsent(false); }} disabled={sellerSetupSaving} className="rounded-lg border px-4 py-2 text-sm font-semibold dark:border-gray-600">Edit settings</button></div>
+                      {sellerEnvironment === "PRODUCTION" && !sellerSetup.productionMutationsEnabled && <p className="mt-2 text-xs text-amber-700 dark:text-amber-300">Production creation is disabled for this account. You can review the configuration, but it cannot be submitted.</p>}
+                    </>}
                   </div>
 
                   <div className="mt-5 rounded-lg bg-gray-50 p-4 dark:bg-gray-800">
