@@ -62,7 +62,7 @@ type SellerSetupResponse = {
     scopes: { account: boolean; inventory: boolean };
     sellerRegistrationCompleted: boolean | null;
     sellingPolicyManagement: boolean | null;
-    errors: Record<string, { category: "authorization" | "api"; status: number; message: string } | undefined>;
+    errors: Record<string, { category: "authorization" | "api"; status: number; message: string; errorCodes: number[] } | undefined>;
     missingPolicies: SellerPolicyKind[];
   };
 };
@@ -146,7 +146,20 @@ export default function SettingsPage() {
       }
       setSellerSetupApiError(null);
       setSellerSetupResponse(payload);
-      setSellerSelection(payload.selected ?? {});
+      const saved = payload.selected ?? {};
+      const selection: SellerSetupSelection = {};
+      if (payload.locations.some((location) => location.merchantLocationKey === saved.merchantLocationKey)) {
+        selection.merchantLocationKey = saved.merchantLocationKey;
+      } else if (payload.locations.length === 1) {
+        selection.merchantLocationKey = payload.locations[0].merchantLocationKey;
+      }
+      for (const kind of ["payment", "fulfillment", "return"] as const) {
+        const available = payload.policies[kind];
+        const selected = saved[kind];
+        if (selected && available.some((policy) => policy.id === selected)) selection[kind] = selected;
+        else if (available.length === 1) selection[kind] = available[0].id;
+      }
+      setSellerSelection(selection);
     } catch (error) {
       setSellerSetupResponse(null);
       setSellerSetupError(error instanceof Error ? error.message : "Could not load eBay seller setup.");
@@ -612,7 +625,7 @@ export default function SettingsPage() {
                       <li>{sellerSetup.readiness.scopes.inventory ? "✓" : "○"} sell.inventory access: {sellerSetup.readiness.scopes.inventory ? "location API call succeeded" : "unverified"}</li>
                     </ul>
                     {sellerSetup.readiness.missingPolicies.map((kind) => <p key={kind} className="mt-2 text-sm text-amber-700 dark:text-amber-300">No {kind} policies exist on this eBay account. This is different from an authorization failure; create one in eBay Seller Hub.</p>)}
-                    {Object.entries(sellerSetup.readiness.errors).map(([operation, details]) => details && <p key={operation} role="status" className="mt-2 text-sm text-amber-700 dark:text-amber-300">{operation}: {details.category === "authorization" ? `eBay authorization failed (HTTP ${details.status}); reconnect eBay to request the required permissions.` : `eBay API error (HTTP ${details.status}): ${details.message}`}</p>)}
+                    {Object.entries(sellerSetup.readiness.errors).map(([operation, details]) => details && <p key={operation} role="status" className="mt-2 text-sm text-amber-700 dark:text-amber-300">{operation}: {details.category === "authorization" ? `eBay authorization failed (HTTP ${details.status})` : `eBay API error (HTTP ${details.status})`}: {details.message}{details.errorCodes.length ? ` (eBay error code${details.errorCodes.length === 1 ? "" : "s"} ${details.errorCodes.join(", ")})` : ""}. {details.category === "authorization" ? "Reconnect eBay to renew the required access." : "Retry or check this operation in Seller Setup."}</p>)}
                     {sellerSetup.readiness.sellerRegistrationCompleted === false && <a href="https://www.ebay.com/sh/ovw" target="_blank" rel="noopener noreferrer" className="mt-2 inline-block text-sm font-medium text-blue-600 hover:underline dark:text-blue-400">Complete seller registration in eBay Seller Hub</a>}
                     {Object.values(sellerSetup.readiness.errors).some((details) => details?.category === "authorization") && <p className="mt-2 text-sm text-amber-700 dark:text-amber-300">Some eBay access is unauthorized. Disconnect/reconnect eBay to request the required account and inventory permissions.</p>}
                   </div>

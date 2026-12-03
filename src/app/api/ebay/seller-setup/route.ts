@@ -8,6 +8,7 @@ import {
   type EbaySellerEnvironment,
 } from "@/lib/ebay/sellerSetup";
 import { getDomesticShippingServices } from "@/lib/ebay/sellerSetupMutations";
+import { ProductionEbayLocationError } from "@/lib/ebay/productionLocations";
 
 export const runtime = "nodejs";
 
@@ -47,7 +48,7 @@ export async function GET(request: Request) {
     const token = environment === "PRODUCTION"
       ? await getProductionEbayAccessToken(context.user.id)
       : await getEbayAccessToken(context.user.id);
-    const data = await getEbaySellerSetupData(context.user.id, environment);
+    const data = await getEbaySellerSetupData(context.user.id, environment, token);
     let shippingServices: Awaited<ReturnType<typeof getDomesticShippingServices>> = [];
     let shippingServicesError: string | undefined;
     try {
@@ -71,10 +72,11 @@ export async function GET(request: Request) {
     });
     return Response.json({
       error: error instanceof Error ? error.message : "Could not load eBay seller setup.",
-      category: error instanceof EbaySellerSetupError ? error.category : "api",
-      status: error instanceof EbaySellerSetupError ? error.status : 502,
-      reauthorize: error instanceof EbaySellerSetupError && error.category === "authorization",
-    }, { status: error instanceof EbaySellerSetupError ? error.status : 502 });
+      category: error instanceof EbaySellerSetupError ? error.category : error instanceof ProductionEbayLocationError && (error.status === 401 || error.status === 403) ? "authorization" : "api",
+      status: error instanceof EbaySellerSetupError || error instanceof ProductionEbayLocationError ? error.status : 502,
+      errorCodes: error instanceof EbaySellerSetupError || error instanceof ProductionEbayLocationError ? error.errorCodes : [],
+      reauthorize: error instanceof EbaySellerSetupError && error.category === "authorization" || error instanceof ProductionEbayLocationError && (error.status === 401 || error.status === 403),
+    }, { status: error instanceof EbaySellerSetupError || error instanceof ProductionEbayLocationError ? error.status : 502 });
   }
 }
 

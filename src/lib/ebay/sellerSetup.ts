@@ -1,6 +1,6 @@
 import { getEbayAccessToken } from "@/lib/ebay/getAccessToken";
 import { getProductionEbayAccessToken } from "@/lib/ebay/getProductionAccessToken";
-import { getProductionEbayLocations } from "@/lib/ebay/productionLocations";
+import { getProductionEbayLocations, ProductionEbayLocationError } from "@/lib/ebay/productionLocations";
 
 export type EbaySellerEnvironment = "PRODUCTION" | "SANDBOX";
 export type EbayPolicyKind = "payment" | "fulfillment" | "return";
@@ -26,10 +26,11 @@ export type EbaySellerApiError = {
   category: "authorization" | "api";
   status: number;
   message: string;
+  errorCodes: number[];
 };
 
 export class EbaySellerSetupError extends Error {
-  constructor(message: string, readonly category: EbaySellerApiError["category"], readonly status: number) {
+  constructor(message: string, readonly category: EbaySellerApiError["category"], readonly status: number, readonly errorCodes: number[] = []) {
     super(message);
     this.name = "EbaySellerSetupError";
   }
@@ -43,13 +44,17 @@ const API_BASE: Record<EbaySellerEnvironment, string> = {
 async function readEbayError(response: Response, fallback: string): Promise<EbaySellerSetupError> {
   const text = await response.text();
   let message = fallback;
+  const errorCodes: number[] = [];
   if (text) {
     try {
       const body: unknown = JSON.parse(text);
       if (body && typeof body === "object" && "errors" in body && Array.isArray(body.errors)) {
-        const first = body.errors[0];
-        if (first && typeof first === "object" && "message" in first && typeof first.message === "string") {
-          message = first.message;
+        for (const item of body.errors) {
+          if (!item || typeof item !== "object") continue;
+          if ("errorId" in item && typeof item.errorId === "number") errorCodes.push(item.errorId);
+          if (message === fallback && "message" in item && typeof item.message === "string") {
+            message = item.message;
+          }
         }
       }
     } catch {
@@ -57,7 +62,7 @@ async function readEbayError(response: Response, fallback: string): Promise<Ebay
     }
   }
   const category = response.status === 401 || response.status === 403 ? "authorization" : "api";
-  return new EbaySellerSetupError(message, category, response.status);
+  return new EbaySellerSetupError(message, category, response.status, errorCodes);
 }
 
 async function checkedJson<T>(response: Response, fallback: string): Promise<T> {
@@ -67,9 +72,12 @@ async function checkedJson<T>(response: Response, fallback: string): Promise<T> 
 
 function errorDetails(error: unknown): EbaySellerApiError {
   if (error instanceof EbaySellerSetupError) {
-    return { category: error.category, status: error.status, message: error.message };
+    return { category: error.category, status: error.status, message: error.message, errorCodes: error.errorCodes };
   }
-  return { category: "api", status: 0, message: "Could not reach the eBay API. Try again." };
+  if (error instanceof ProductionEbayLocationError) {
+    return { category: error.status === 401 || error.status === 403 ? "authorization" : "api", status: error.status, message: error.message, errorCodes: error.errorCodes };
+  }
+  return { category: "api", status: 0, message: "Could not reach the eBay API. Try again.", errorCodes: [] };
 }
 
 function hasProgram(programs: unknown): boolean {
@@ -102,6 +110,9 @@ async function getLocations(accessToken: string, environment: EbaySellerEnvironm
       total?: number;
     };
     total = data.total ?? 0;
+    if (!Array.isArray(data.locations)) {
+      throw new EbaySellerSetupError("eBay returned an unexpected inventory location response.", "api", response.status);
+    }
     for (const location of data.locations ?? []) {
       if (location.merchantLocationStatus === "ENABLED" && location.merchantLocationKey) {
         locations.push({ merchantLocationKey: location.merchantLocationKey, name: location.name ?? location.merchantLocationKey });
@@ -181,7 +192,9 @@ export async function getEbaySellerSetupData(
       scopes.account = scopes.account || result.value.ok;
       const property = kind === "fulfillment" ? "fulfillmentPolicies" : kind === "payment" ? "paymentPolicies" : "returnPolicies";
       const entries = policyEntries(policyData[kind], property);
-      if (entries && entries.length === 0) readiness.missingPolicies.push(kind);
+      if (!entries) {
+        readiness.errors[kind] = { category: "api", status: result.value.status, message: `eBay returned an unexpected ${kind} policy response.`, errorCodes: [] };
+      } else if (entries.length === 0) readiness.missingPolicies.push(kind);
     } catch (error) {
       readiness.errors[kind] = errorDetails(error);
     }

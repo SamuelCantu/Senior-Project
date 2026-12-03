@@ -1,12 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { createClient } from "@/lib/supabase/client";
-import BonanzaPreview from "./BonanzaPreview";
-import BonanzaPreparation from "./BonanzaPreparation";
-import BonanzaLiveControls from "./BonanzaLiveControls";
 import { useRouter } from "next/navigation";
 
 /*
@@ -223,8 +220,6 @@ export default function GenerateListingPage() {
     publishingEbay,
     setPublishingEbay,
   ] = useState(false);
-  const [selectedMarketplaces, setSelectedMarketplaces] = useState({ ebay: true, bonanza: false });
-  const [bonanzaPublishAction, setBonanzaPublishAction] = useState<(() => void) | null>(null);
   const [ebayPublishError, setEbayPublishError] = useState("");
 
   const [
@@ -241,6 +236,7 @@ export default function GenerateListingPage() {
   const [ebaySellerPolicies, setEbaySellerPolicies] = useState<EbaySellerPolicies>({ payment: [], fulfillment: [], return: [] });
   const [selectedEbayPolicies, setSelectedEbayPolicies] = useState({ payment: "", fulfillment: "", return: "" });
   const [ebaySellerSetupError, setEbaySellerSetupError] = useState("");
+  const [ebaySellerSetupFailures, setEbaySellerSetupFailures] = useState<Partial<Record<"privileges" | "programs" | "locations" | "payment" | "fulfillment" | "return", string>>>({});
   const [loadingEbayLocations, setLoadingEbayLocations] = useState(false);
 
   /*
@@ -256,10 +252,6 @@ export default function GenerateListingPage() {
     );
   }, [products, selectedProductId]);
   const quantityInput = quantityOverride ?? selectedProduct?.quantity.toString() ?? "";
-  const updateBonanzaPublishAction = useCallback((action: (() => void) | null) => {
-    setBonanzaPublishAction(() => action);
-  }, []);
-
   /*
    * =====================================================
    * SORT PRODUCT IMAGES
@@ -1421,25 +1413,54 @@ export default function GenerateListingPage() {
           selected?: { merchantLocationKey?: string; payment?: string; fulfillment?: string; return?: string };
           locations?: EbayProductionLocation[];
           policies?: EbaySellerPolicies;
+          readiness?: {
+            errors?: Partial<Record<"privileges" | "programs" | "locations" | "payment" | "fulfillment" | "return", {
+              category: "authorization" | "api";
+              status: number;
+              message: string;
+              errorCodes: number[];
+            }>>;
+            missingPolicies?: Array<"payment" | "fulfillment" | "return">;
+          };
         };
         if (!setupResponse.ok) throw new Error(setupData.error || "Could not load saved eBay seller defaults.");
         const locations = setupData.locations ?? [];
+        const policies = setupData.policies ?? { payment: [], fulfillment: [], return: [] };
         setEbayProductionLocations(locations);
-        setEbaySellerPolicies(setupData.policies ?? { payment: [], fulfillment: [], return: [] });
+        setEbaySellerPolicies(policies);
         setSelectedEbayLocationKey((current) => {
           const saved = setupData.selected?.merchantLocationKey;
           if (saved && locations.some((location) => location.merchantLocationKey === saved)) return saved;
-          return locations.some((location) => location.merchantLocationKey === current) ? current : locations[0]?.merchantLocationKey ?? "";
+          if (locations.some((location) => location.merchantLocationKey === current)) return current;
+          return locations.length === 1 ? locations[0].merchantLocationKey : "";
         });
-        setSelectedEbayPolicies({
-          payment: setupData.selected?.payment ?? "",
-          fulfillment: setupData.selected?.fulfillment ?? "",
-          return: setupData.selected?.return ?? "",
+        setSelectedEbayPolicies((current) => {
+          const selectPolicy = (kind: keyof EbaySellerPolicies) => {
+            const saved = setupData.selected?.[kind];
+            if (saved && policies[kind].some((policy) => policy.id === saved)) return saved;
+            if (policies[kind].some((policy) => policy.id === current[kind])) return current[kind];
+            return policies[kind].length === 1 ? policies[kind][0].id : "";
+          };
+          return { payment: selectPolicy("payment"), fulfillment: selectPolicy("fulfillment"), return: selectPolicy("return") };
         });
-        setEbaySellerSetupError("");
+        const failures = Object.entries(setupData.readiness?.errors ?? {}).flatMap(([operation, details]) => {
+          if (!details) return [];
+          const codeSuffix = details.errorCodes.length ? `; eBay error code${details.errorCodes.length === 1 ? "" : "s"} ${details.errorCodes.join(", ")}` : "";
+          const advice = details.category === "authorization"
+            ? " Reconnect eBay to renew the required access."
+            : " Retry the request or open Seller Setup for troubleshooting.";
+          return [`${operation}: ${details.message} (HTTP ${details.status}${codeSuffix}).${advice}`];
+        });
+        setEbaySellerSetupFailures(Object.fromEntries(
+          Object.entries(setupData.readiness?.errors ?? {}).flatMap(([operation, details]) => details ? [[operation, `Request failed (HTTP ${details.status}${details.errorCodes.length ? `; eBay error code${details.errorCodes.length === 1 ? "" : "s"} ${details.errorCodes.join(", ")}` : ""}): ${details.message}`]] : [])
+        ));
+        const missing = setupData.readiness?.missingPolicies ?? [];
+        const explanations = missing.map((kind) => `No ${kind} policy exists; configure one in eBay Seller Hub.`);
+        setEbaySellerSetupError([...failures, ...explanations].join(" "));
       } catch (setupError) {
         setEbayProductionLocations([]);
         setEbaySellerPolicies({ payment: [], fulfillment: [], return: [] });
+        setEbaySellerSetupFailures({ locations: "Could not retrieve inventory locations.", payment: "Could not retrieve policies.", fulfillment: "Could not retrieve policies.", return: "Could not retrieve policies." });
         setEbaySellerSetupError(
           setupError instanceof Error
             ? setupError.message
@@ -2622,37 +2643,21 @@ export default function GenerateListingPage() {
                     </div>
 
                     <section className="space-y-4 rounded-lg border p-4 dark:border-gray-700">
-                      <h3 className="text-lg font-semibold">Marketplace publishing</h3>
-                      <p className="text-sm text-gray-600 dark:text-gray-400">Select one or both marketplaces. Complete each marketplace&apos;s preparation and review before using the shared publish action. Results are reported independently.</p>
-                      <div className="flex flex-wrap gap-6">
-                        <label className="flex items-center gap-2"><input type="checkbox" checked={selectedMarketplaces.ebay} onChange={(event) => setSelectedMarketplaces((current) => ({ ...current, ebay: event.target.checked }))} />eBay Production</label>
-                        <label className="flex items-center gap-2"><input type="checkbox" checked={selectedMarketplaces.bonanza} onChange={(event) => setSelectedMarketplaces((current) => ({ ...current, bonanza: event.target.checked }))} />Bonanza</label>
-                      </div>
-                      <div className="grid gap-4">
-                        <BonanzaPreview draft={result} product={selectedProduct} images={selectedImages} />
-                        <BonanzaPreparation key={result.id} draftId={result.id} />
-                        <BonanzaLiveControls key={`live-${result.id}`} draftId={result.id} onPublishActionChange={updateBonanzaPublishAction} />
-                      </div>
+                      <h3 className="text-lg font-semibold">eBay Production publishing</h3>
+                      <p className="text-sm text-gray-600 dark:text-gray-400">Complete eBay preparation and review, then use the button to publish this approved listing.</p>
                       <button
                         type="button"
-                        onClick={() => {
-                          if (selectedMarketplaces.ebay) void handlePublishToEbay();
-                          if (selectedMarketplaces.bonanza) bonanzaPublishAction?.();
-                        }}
+                        onClick={() => void handlePublishToEbay()}
                         disabled={
-                          (!selectedMarketplaces.ebay && !selectedMarketplaces.bonanza) ||
                           publishingEbay ||
-                          (selectedMarketplaces.ebay && (
-                            !result || result.status !== "APPROVED" || !ebayPreparation ||
-                            !ebayPublishValidation.ready || !selectedEbayLocationKey ||
-                            !selectedEbayPolicies.payment || !selectedEbayPolicies.fulfillment ||
-                            !selectedEbayPolicies.return || ebayProductionLocations.length === 0
-                          )) ||
-                          (selectedMarketplaces.bonanza && !bonanzaPublishAction)
+                          !result || result.status !== "APPROVED" || !ebayPreparation ||
+                          !ebayPublishValidation.ready || !selectedEbayLocationKey ||
+                          !selectedEbayPolicies.payment || !selectedEbayPolicies.fulfillment ||
+                          !selectedEbayPolicies.return || ebayProductionLocations.length === 0
                         }
                         className="w-full rounded-lg bg-red-700 px-6 py-3 font-semibold text-white hover:bg-red-800 disabled:cursor-not-allowed disabled:bg-gray-400"
                       >
-                        {publishingEbay ? "Publishing to selected marketplaces..." : `Publish to ${selectedMarketplaces.ebay && selectedMarketplaces.bonanza ? "eBay Production and Bonanza" : selectedMarketplaces.ebay ? "eBay Production" : selectedMarketplaces.bonanza ? "Bonanza" : "selected marketplaces"}`}
+                        {publishingEbay ? "Publishing to eBay Production..." : "Publish to eBay Production"}
                       </button>
                     </section>
 
@@ -3159,6 +3164,7 @@ export default function GenerateListingPage() {
                                   disabled={publishingEbay}
                                   className="w-full rounded-lg border px-3 py-2"
                                 >
+                                  <option value="">Select an inventory location</option>
                                   {ebayProductionLocations.map((location) => (
                                     <option key={location.merchantLocationKey} value={location.merchantLocationKey}>
                                       {location.name}
@@ -3168,7 +3174,7 @@ export default function GenerateListingPage() {
                               </div>
                             ) : (
                               <div className="rounded-lg border border-yellow-300 bg-yellow-50 p-4 text-sm text-yellow-900 dark:border-yellow-800 dark:bg-yellow-950 dark:text-yellow-200">
-                                No enabled eBay Production location was found. Create a shipping origin in eBay Seller Hub, then refresh seller setup in Settings.
+                                {ebaySellerSetupFailures.locations ?? <>No enabled eBay Production location was found. Create a shipping origin in <a href="https://www.ebay.com/sh/ovw" target="_blank" rel="noopener noreferrer" className="font-semibold underline">eBay Seller Hub</a>, then refresh seller setup in Settings.</>}
                               </div>
                             )}
                             {(["fulfillment", "payment", "return"] as const).map((kind) => {
@@ -3187,7 +3193,7 @@ export default function GenerateListingPage() {
                                     <option value="">Select a policy</option>
                                     {policies.map((policy) => <option key={policy.id} value={policy.id}>{policy.name}</option>)}
                                   </select>
-                                  {policies.length === 0 && <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">No policy found. <Link href="/settings" className="font-semibold underline">Open Seller Setup</Link> for details.</p>}
+                                  {policies.length === 0 && <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">{ebaySellerSetupFailures[kind] ?? <>No {kind} policy is available. Configure one in <a href="https://www.ebay.com/sh/ovw" target="_blank" rel="noopener noreferrer" className="font-semibold underline">eBay Seller Hub</a>.</>} <Link href="/settings" className="font-semibold underline">Open Seller Setup</Link> for details.</p>}
                                 </div>
                               );
                             })}
