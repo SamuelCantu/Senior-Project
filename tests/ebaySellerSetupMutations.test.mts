@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { runSellerSetupMutation } from "../src/lib/ebay/sellerSetupMutations.ts";
+import { getDomesticShippingServices, runSellerSetupMutation } from "../src/lib/ebay/sellerSetupMutations.ts";
 import { getEbaySellerSetupData } from "../src/lib/ebay/sellerSetup.ts";
 import { enableBusinessPolicyEnrollment } from "../src/lib/ebay/businessPolicyEnrollment.ts";
 import { isProductionSellerSetupAllowed } from "../src/lib/ebay/sellerSetupAuthorization.ts";
@@ -185,8 +185,15 @@ test("reports a failed policy retrieval separately from a genuinely empty policy
   }
 });
 
-function shippingXml() {
-  return `<?xml version="1.0"?><GeteBayDetailsResponse><Ack>Success</Ack><ShippingServiceDetails><Description>USPS Priority Mail</Description><ShippingService>USPSPriority</ShippingService><ShippingCarrier>USPS</ShippingCarrier><ValidForSellingFlow>true</ValidForSellingFlow><InternationalService>false</InternationalService><ServiceType>Flat</ServiceType></ShippingServiceDetails></GeteBayDetailsResponse>`;
+function shippingServices() {
+  return {
+    shippingServices: [
+      { description: "USPS Priority Mail", shippingService: "USPSPriority", shippingCarrier: "USPS", validForSellingFlow: true, internationalService: false, shippingCostTypes: ["FLAT_RATE"] },
+      { description: "International Priority", shippingService: "USPSPriorityMailInternational", shippingCarrier: "USPS", validForSellingFlow: true, internationalService: true, shippingCostTypes: ["FLAT_RATE"] },
+      { description: "Calculated service", shippingService: "USPSParcel", shippingCarrier: "USPS", validForSellingFlow: true, internationalService: false, shippingCostTypes: ["CALCULATED"] },
+      { description: "Not valid for listings", shippingService: "LegacyService", shippingCarrier: "USPS", validForSellingFlow: false, internationalService: false, shippingCostTypes: ["FLAT_RATE"] },
+    ],
+  };
 }
 
 function mockFetch(options: { registration?: boolean; denied?: boolean; existingPolicies?: Record<string, string>; ambiguousFulfillment?: boolean; ambiguousFulfillmentName?: string } = {}) {
@@ -199,7 +206,7 @@ function mockFetch(options: { registration?: boolean; denied?: boolean; existing
     const method = init.method ?? "GET";
     const body = typeof init.body === "string" ? init.body : "";
     calls.push({ url, method, body });
-    if (url.includes("/ws/api.dll")) return new Response(shippingXml(), { status: 200 });
+    if (url.includes("/sell/metadata/v1/shipping/marketplace/EBAY_US/get_shipping_services")) return Response.json(shippingServices());
     if (url.endsWith("/privilege")) return Response.json({ sellerRegistrationCompleted: options.registration !== false });
     if (options.denied && url.endsWith("/program/get_opted_in_programs")) return new Response("{}", { status: 403 });
     if (url.endsWith("/program/get_opted_in_programs")) return Response.json({ programs: [{ programType: "SELLING_POLICY_MANAGEMENT" }] });
@@ -223,6 +230,31 @@ function mockFetch(options: { registration?: boolean; denied?: boolean; existing
         else if (kind === "return" && isNew) entries.push({ ...base, returnsAccepted: true, returnPeriod: { value: 30, unit: "DAY" }, returnShippingCostPayer: "BUYER", refundMethod: "MONEY_BACK" });
         else entries.push(base);
       }
+
+      test("retrieves Metadata API shipping services and keeps only valid domestic flat-rate services", async () => {
+        const calls: Array<{ url: string; authorization: string | null; accept: string | null }> = [];
+        const services = await getDomesticShippingServices("metadata-token", "PRODUCTION", async (input, init) => {
+          calls.push({ url: String(input), authorization: new Headers(init?.headers).get("Authorization"), accept: new Headers(init?.headers).get("Accept") });
+          return Response.json(shippingServices());
+        });
+        assert.deepEqual(services, [{ carrierCode: "USPS", serviceCode: "USPSPriority", description: "USPS Priority Mail" }]);
+        assert.deepEqual(calls, [{
+          url: "https://api.ebay.com/sell/metadata/v1/shipping/marketplace/EBAY_US/get_shipping_services",
+          authorization: "Bearer metadata-token",
+          accept: "application/json",
+        }]);
+      });
+
+      test("surfaces HTTP status and eBay code for shipping metadata failures", async () => {
+        await assert.rejects(
+          getDomesticShippingServices("token", "SANDBOX", async () => new Response(JSON.stringify({ errors: [{ errorId: 46001 }] }), { status: 400 })),
+          /HTTP 400; eBay error code 46001/,
+        );
+      });
+
+      test("rejects unexpected successful shipping metadata response shapes", async () => {
+        await assert.rejects(getDomesticShippingServices("token", "SANDBOX", async () => Response.json({ services: [] })), /unexpected shipping-services response/);
+      });
       return Response.json({ [collection]: entries });
     }
     if (url.includes("/sell/account/v1/") && url.endsWith("_policy") && method === "POST") {

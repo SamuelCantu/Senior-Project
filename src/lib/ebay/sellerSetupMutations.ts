@@ -43,46 +43,37 @@ export class EbaySellerSetupMutationError extends Error {
   }
 }
 
-function xmlValue(xml: string, tag: string): string | undefined {
-  const match = new RegExp(`<${tag}(?:\\s[^>]*)?>([^<]*)<\\/${tag}>`, "i").exec(xml);
-  return match?.[1]?.trim();
-}
-
 export async function getDomesticShippingServices(
   token: string,
   environment: EbaySellerEnvironment,
   fetcher: typeof fetch = fetch,
 ): Promise<EbayDomesticShippingService[]> {
-  const response = await fetcher(`${API_BASE[environment]}/ws/api.dll`, {
-    method: "POST",
+  const response = await fetcher(`${API_BASE[environment]}/sell/metadata/v1/shipping/marketplace/${MARKETPLACE}/get_shipping_services`, {
     headers: {
       Authorization: `Bearer ${token}`,
-      "X-EBAY-API-CALL-NAME": "GeteBayDetails",
-      "X-EBAY-API-SITEID": "0",
-      "X-EBAY-API-COMPATIBILITY-LEVEL": "1429",
-      "Content-Type": "text/xml",
-      Accept: "text/xml",
+      Accept: "application/json",
     },
-    body: '<?xml version="1.0" encoding="utf-8"?><GeteBayDetailsRequest xmlns="urn:ebay:apis:eBLBaseComponents"><DetailName>ShippingServiceDetails</DetailName></GeteBayDetailsRequest>',
     cache: "no-store",
   });
-  const xml = await response.text();
-  if (!response.ok) throw new Error(`Could not retrieve eBay shipping services (HTTP ${response.status}).`);
-  if (/<Ack>Failure<\/Ack>/i.test(xml) || /<Errors(?:\s|>)/i.test(xml)) throw new Error("eBay could not provide supported domestic shipping services.");
-
-  const services: EbayDomesticShippingService[] = [];
-  const blocks = xml.match(/<ShippingServiceDetails(?:\s[^>]*)?>[\s\S]*?<\/ShippingServiceDetails>/gi) ?? [];
-  for (const block of blocks) {
-    if (xmlValue(block, "ValidForSellingFlow")?.toLowerCase() !== "true") continue;
-    if (xmlValue(block, "InternationalService")?.toLowerCase() === "true") continue;
-    const costTypes = [...block.matchAll(/<ServiceType(?:\s[^>]*)?>([^<]*)<\/ServiceType>/gi)].map((match) => match[1].trim().toLowerCase());
-    if (!costTypes.includes("flat")) continue;
-    const carrierCode = xmlValue(block, "ShippingCarrier");
-    const serviceCode = xmlValue(block, "ShippingService");
-    if (!carrierCode || !serviceCode) continue;
-    services.push({ carrierCode, serviceCode, description: xmlValue(block, "Description") ?? serviceCode });
+  const responseBody: unknown = await response.json().catch(() => null);
+  if (!response.ok) {
+    const errors = responseBody && typeof responseBody === "object" && "errors" in responseBody && Array.isArray(responseBody.errors)
+      ? responseBody.errors
+      : [];
+    const codes = errors.flatMap((entry: unknown) => entry && typeof entry === "object" && "errorId" in entry && typeof entry.errorId === "number" ? [entry.errorId] : []);
+    throw new Error(`Could not retrieve eBay shipping services (HTTP ${response.status}${codes.length ? `; eBay error code${codes.length === 1 ? "" : "s"} ${codes.join(", ")}` : ""}). Retry, or reconnect eBay if access was denied.`);
   }
-  return services;
+  if (!responseBody || typeof responseBody !== "object" || !("shippingServices" in responseBody) || !Array.isArray(responseBody.shippingServices)) {
+    throw new Error("eBay returned an unexpected shipping-services response. Retry the request.");
+  }
+  return responseBody.shippingServices.flatMap((entry: unknown) => {
+    if (!entry || typeof entry !== "object") return [];
+    const service = entry as Record<string, unknown>;
+    if (service.validForSellingFlow !== true || service.internationalService !== false) return [];
+    if (!Array.isArray(service.shippingCostTypes) || !service.shippingCostTypes.includes("FLAT_RATE")) return [];
+    if (typeof service.shippingCarrier !== "string" || typeof service.shippingService !== "string" || typeof service.description !== "string") return [];
+    return [{ carrierCode: service.shippingCarrier, serviceCode: service.shippingService, description: service.description }];
+  });
 }
 
 export function validateSellerSetupPlan(value: unknown): SellerSetupPlan {
