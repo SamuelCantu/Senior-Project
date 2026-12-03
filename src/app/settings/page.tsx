@@ -643,7 +643,8 @@ export default function SettingsPage() {
                           <option key={location.merchantLocationKey} value={location.merchantLocationKey}>{location.name}</option>
                         ))}
                       </select>
-                      {sellerSetup.locations.length === 0 && <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">No enabled location is available. Create a shipping origin in eBay Seller Hub, then refresh the list.</p>}
+                      {sellerSetup.readiness.errors.locations && <p role="alert" className="mt-1 text-xs text-red-600 dark:text-red-400">Request failed (HTTP {sellerSetup.readiness.errors.locations.status}{sellerSetup.readiness.errors.locations.errorCodes.length ? `; eBay error code${sellerSetup.readiness.errors.locations.errorCodes.length === 1 ? "" : "s"} ${sellerSetup.readiness.errors.locations.errorCodes.join(", ")}` : ""}): {sellerSetup.readiness.errors.locations.message}. {sellerSetup.readiness.errors.locations.category === "authorization" ? "Reconnect eBay to renew access." : "Use Refresh eBay lists to retry."}</p>}
+                      {!sellerSetup.readiness.errors.locations && sellerSetup.locations.length === 0 && <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">No enabled location is available. Create a shipping origin in <a href="https://www.ebay.com/sh/ovw" target="_blank" rel="noopener noreferrer" className="font-semibold underline">eBay Seller Hub</a>, then refresh the list.</p>}
                     </div>
 
                     {(["fulfillment", "payment", "return"] as const).map((kind) => {
@@ -660,7 +661,8 @@ export default function SettingsPage() {
                             <option value="">Select a policy</option>
                             {sellerSetup.policies[kind].map((policy) => <option key={policy.id} value={policy.id}>{policy.name}</option>)}
                           </select>
-                          {sellerSetup.policies[kind].length === 0 && <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">No {kind} policy was found. Create one in eBay Seller Hub, then refresh the list.</p>}
+                          {sellerSetup.readiness.errors[kind] && <p role="alert" className="mt-1 text-xs text-red-600 dark:text-red-400">Request failed (HTTP {sellerSetup.readiness.errors[kind]?.status}{sellerSetup.readiness.errors[kind]?.errorCodes.length ? `; eBay error code${sellerSetup.readiness.errors[kind]?.errorCodes.length === 1 ? "" : "s"} ${sellerSetup.readiness.errors[kind]?.errorCodes.join(", ")}` : ""}): {sellerSetup.readiness.errors[kind]?.message}. {sellerSetup.readiness.errors[kind]?.category === "authorization" ? "Reconnect eBay to renew access." : "Use Refresh eBay lists to retry."}</p>}
+                          {!sellerSetup.readiness.errors[kind] && sellerSetup.readiness.missingPolicies.includes(kind) && sellerSetup.policies[kind].length === 0 && <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">No {kind} policy exists. Create one in <a href="https://www.ebay.com/sh/ovw" target="_blank" rel="noopener noreferrer" className="font-semibold underline">eBay Seller Hub</a>, then refresh the list.</p>}
                         </div>
                       );
                     })}

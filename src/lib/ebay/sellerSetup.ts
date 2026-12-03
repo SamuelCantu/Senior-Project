@@ -114,6 +114,9 @@ async function getLocations(accessToken: string, environment: EbaySellerEnvironm
       throw new EbaySellerSetupError("eBay returned an unexpected inventory location response.", "api", response.status);
     }
     for (const location of data.locations ?? []) {
+      if (!location || typeof location !== "object" || typeof location.merchantLocationStatus !== "string" || (location.merchantLocationStatus === "ENABLED" && (typeof location.merchantLocationKey !== "string" || !location.merchantLocationKey)) || (location.name !== undefined && typeof location.name !== "string")) {
+        throw new EbaySellerSetupError("eBay returned an invalid inventory location entry.", "api", response.status);
+      }
       if (location.merchantLocationStatus === "ENABLED" && location.merchantLocationKey) {
         locations.push({ merchantLocationKey: location.merchantLocationKey, name: location.name ?? location.merchantLocationKey });
       }
@@ -194,6 +197,8 @@ export async function getEbaySellerSetupData(
       const entries = policyEntries(policyData[kind], property);
       if (!entries) {
         readiness.errors[kind] = { category: "api", status: result.value.status, message: `eBay returned an unexpected ${kind} policy response.`, errorCodes: [] };
+      } else if (entries.some((entry) => !isPolicyEntry(entry, idFieldFor(kind)))) {
+        readiness.errors[kind] = { category: "api", status: result.value.status, message: `eBay returned an invalid ${kind} policy entry.`, errorCodes: [] };
       } else if (entries.length === 0) readiness.missingPolicies.push(kind);
     } catch (error) {
       readiness.errors[kind] = errorDetails(error);
@@ -204,6 +209,16 @@ export async function getEbaySellerSetupData(
     if (!value || typeof value !== "object" || !(property in value)) return undefined;
     const entries = (value as Record<string, unknown>)[property];
     return Array.isArray(entries) ? entries : undefined;
+  }
+
+  function idFieldFor(kind: EbayPolicyKind): string {
+    return kind === "fulfillment" ? "fulfillmentPolicyId" : kind === "payment" ? "paymentPolicyId" : "returnPolicyId";
+  }
+
+  function isPolicyEntry(entry: unknown, idField: string): boolean {
+    if (!entry || typeof entry !== "object" || !(idField in entry)) return false;
+    const record = entry as Record<string, unknown>;
+    return typeof record[idField] === "string" && record[idField] !== "" && (record.name === undefined || typeof record.name === "string");
   }
 
   function policyList(kind: EbayPolicyKind, property: string, idField: string): EbaySellerPolicy[] {

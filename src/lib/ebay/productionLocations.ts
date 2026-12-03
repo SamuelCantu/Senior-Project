@@ -71,6 +71,9 @@ export async function getProductionEbayLocations(
       throw new ProductionEbayLocationError("eBay returned an unexpected inventory location response.", response.status);
     }
     for (const location of data.locations ?? []) {
+      if (!location || typeof location !== "object" || typeof location.merchantLocationStatus !== "string" || (location.merchantLocationStatus === "ENABLED" && (typeof location.merchantLocationKey !== "string" || !location.merchantLocationKey)) || (location.name !== undefined && typeof location.name !== "string")) {
+        throw new ProductionEbayLocationError("eBay returned an invalid inventory location entry.", response.status);
+      }
       if (
         location.merchantLocationStatus === "ENABLED" &&
         location.merchantLocationKey

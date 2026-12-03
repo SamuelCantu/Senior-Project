@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { runSellerSetupMutation } from "../src/lib/ebay/sellerSetupMutations.ts";
+import { getEbaySellerSetupData } from "../src/lib/ebay/sellerSetup.ts";
 import {
   claimSellerSetupOperation,
   finishSellerSetupOperation,
@@ -27,6 +28,57 @@ function plan(overrides: Record<string, unknown> = {}) {
 }
 
 const suffix = getSellerSetupRequestHash({ environment: "SANDBOX", selected: {}, create: plan().create }).slice(0, 12);
+
+test("loads Production seller lists with the supplied user token and maps valid response entries", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: Array<{ url: string; authorization: string | null }> = [];
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    calls.push({ url, authorization: new Headers(init?.headers).get("Authorization") });
+    if (url.includes("/sell/inventory/v1/location")) return Response.json({ total: 1, locations: [{ merchantLocationKey: "home", name: "Home", merchantLocationStatus: "ENABLED" }] });
+    if (url.endsWith("/privilege")) return Response.json({ sellerRegistrationCompleted: true });
+    if (url.endsWith("/program/get_opted_in_programs")) return Response.json({ programs: [{ programType: "SELLING_POLICY_MANAGEMENT" }] });
+    const kind = url.includes("fulfillment_policy?") ? "fulfillment" : url.includes("payment_policy?") ? "payment" : "return";
+    const collection = kind === "fulfillment" ? "fulfillmentPolicies" : kind === "payment" ? "paymentPolicies" : "returnPolicies";
+    const id = kind === "fulfillment" ? "fulfillmentPolicyId" : kind === "payment" ? "paymentPolicyId" : "returnPolicyId";
+    return Response.json({ [collection]: [{ [id]: `${kind}-id`, name: `${kind} policy` }] });
+  }) as typeof fetch;
+  try {
+    const setup = await getEbaySellerSetupData("user-id", "PRODUCTION", "user-production-token");
+    assert.deepEqual(setup.locations, [{ merchantLocationKey: "home", name: "Home" }]);
+    assert.deepEqual(setup.policies, {
+      payment: [{ id: "payment-id", name: "payment policy" }],
+      fulfillment: [{ id: "fulfillment-id", name: "fulfillment policy" }],
+      return: [{ id: "return-id", name: "return policy" }],
+    });
+    assert(calls.every(({ url, authorization }) => url.startsWith("https://api.ebay.com/") && authorization === "Bearer user-production-token"));
+    assert(calls.filter(({ url }) => url.includes("_policy?" )).every(({ url }) => url.includes("marketplace_id=EBAY_US")));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("reports a failed policy retrieval separately from a genuinely empty policy list", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input) => {
+    const url = String(input);
+    if (url.includes("/sell/inventory/v1/location")) return Response.json({ total: 0, locations: [] });
+    if (url.endsWith("/privilege")) return Response.json({ sellerRegistrationCompleted: true });
+    if (url.endsWith("/program/get_opted_in_programs")) return Response.json({ programs: [] });
+    if (url.includes("payment_policy?")) return new Response(JSON.stringify({ errors: [{ errorId: 123, message: "Permission denied" }] }), { status: 403 });
+    if (url.includes("fulfillment_policy?")) return Response.json({ fulfillmentPolicies: [] });
+    return Response.json({ returnPolicies: [] });
+  }) as typeof fetch;
+  try {
+    const setup = await getEbaySellerSetupData("user-id", "PRODUCTION", "user-token");
+    assert.equal(setup.readiness.errors.payment?.status, 403);
+    assert.deepEqual(setup.readiness.errors.payment?.errorCodes, [123]);
+    assert.deepEqual(setup.readiness.missingPolicies, ["fulfillment", "return"]);
+    assert.deepEqual(setup.policies.payment, []);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
 
 function shippingXml() {
   return `<?xml version="1.0"?><GeteBayDetailsResponse><Ack>Success</Ack><ShippingServiceDetails><Description>USPS Priority Mail</Description><ShippingService>USPSPriority</ShippingService><ShippingCarrier>USPS</ShippingCarrier><ValidForSellingFlow>true</ValidForSellingFlow><InternationalService>false</InternationalService><ServiceType>Flat</ServiceType></ShippingServiceDetails></GeteBayDetailsResponse>`;
