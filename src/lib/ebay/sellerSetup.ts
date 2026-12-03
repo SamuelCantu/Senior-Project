@@ -13,12 +13,77 @@ export type EbaySellerPolicy = {
 export type EbaySellerSetupData = {
   locations: Array<{ merchantLocationKey: string; name: string }>;
   policies: Record<EbayPolicyKind, EbaySellerPolicy[]>;
+  readiness: {
+    scopes: { account: boolean; inventory: boolean };
+    sellerRegistrationCompleted: boolean | null;
+    sellingPolicyManagement: boolean | null;
+    errors: Partial<Record<"privileges" | "programs" | "locations" | EbayPolicyKind, EbaySellerApiError>>;
+    missingPolicies: EbayPolicyKind[];
+  };
 };
+
+export type EbaySellerApiError = {
+  category: "authorization" | "api";
+  status: number;
+  message: string;
+};
+
+export class EbaySellerSetupError extends Error {
+  constructor(message: string, readonly category: EbaySellerApiError["category"], readonly status: number) {
+    super(message);
+    this.name = "EbaySellerSetupError";
+  }
+}
 
 const API_BASE: Record<EbaySellerEnvironment, string> = {
   PRODUCTION: "https://api.ebay.com",
   SANDBOX: "https://api.sandbox.ebay.com",
 };
+
+async function readEbayError(response: Response, fallback: string): Promise<EbaySellerSetupError> {
+  const text = await response.text();
+  let message = fallback;
+  if (text) {
+    try {
+      const body: unknown = JSON.parse(text);
+      if (body && typeof body === "object" && "errors" in body && Array.isArray(body.errors)) {
+        const first = body.errors[0];
+        if (first && typeof first === "object" && "message" in first && typeof first.message === "string") {
+          message = first.message;
+        }
+      }
+    } catch {
+      // Keep the safe, operation-specific message for non-JSON error bodies.
+    }
+  }
+  const category = response.status === 401 || response.status === 403 ? "authorization" : "api";
+  return new EbaySellerSetupError(message, category, response.status);
+}
+
+async function checkedJson<T>(response: Response, fallback: string): Promise<T> {
+  if (!response.ok) throw await readEbayError(response, fallback);
+  return response.json() as Promise<T>;
+}
+
+function errorDetails(error: unknown): EbaySellerApiError {
+  if (error instanceof EbaySellerSetupError) {
+    return { category: error.category, status: error.status, message: error.message };
+  }
+  return { category: "api", status: 0, message: "Could not reach the eBay API. Try again." };
+}
+
+function hasProgram(programs: unknown): boolean {
+  if (!programs || typeof programs !== "object") return false;
+  const items = "programs" in programs && Array.isArray(programs.programs)
+    ? programs.programs
+    : "optedInPrograms" in programs && Array.isArray(programs.optedInPrograms)
+      ? programs.optedInPrograms
+      : [];
+  return items.some((item: unknown) => {
+    if (typeof item === "string") return item === "SELLING_POLICY_MANAGEMENT";
+    return Boolean(item && typeof item === "object" && "programType" in item && item.programType === "SELLING_POLICY_MANAGEMENT");
+  });
+}
 
 async function getLocations(accessToken: string, environment: EbaySellerEnvironment) {
   if (environment === "PRODUCTION") return getProductionEbayLocations(accessToken);
@@ -31,7 +96,7 @@ async function getLocations(accessToken: string, environment: EbaySellerEnvironm
       `${API_BASE.SANDBOX}/sell/inventory/v1/location?limit=100&offset=${offset}`,
       { headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json" }, cache: "no-store" }
     );
-    if (!response.ok) throw new Error("Could not retrieve eBay inventory locations.");
+    if (!response.ok) throw await readEbayError(response, "Could not retrieve eBay inventory locations.");
     const data = await response.json() as {
       locations?: Array<{ merchantLocationKey?: string; merchantLocationStatus?: string; name?: string }>;
       total?: number;
@@ -56,37 +121,94 @@ export async function getEbaySellerSetupData(
   const accessToken = existingAccessToken ?? (environment === "PRODUCTION"
     ? await getProductionEbayAccessToken(userId)
     : await getEbayAccessToken(userId));
+  const scopes = { account: false, inventory: false };
   const headers = { Authorization: `Bearer ${accessToken}`, Accept: "application/json" };
   const policyEndpoint = `${API_BASE[environment]}/sell/account/v1`;
-  const [locationResponse, paymentResponse, fulfillmentResponse, returnResponse] = await Promise.all([
+  const readiness: EbaySellerSetupData["readiness"] = {
+    scopes,
+    sellerRegistrationCompleted: null,
+    sellingPolicyManagement: null,
+    errors: {},
+    missingPolicies: [],
+  };
+  const locations: EbaySellerSetupData["locations"] = [];
+
+  const statusHeaders = { ...headers, "X-EBAY-C-MARKETPLACE-ID": "EBAY_US" };
+  const [privilegesResult, programsResult, locationsResult] = await Promise.allSettled([
+    fetch(`${policyEndpoint}/privilege`, { headers: statusHeaders, cache: "no-store" }),
+    fetch(`${policyEndpoint}/program/get_opted_in_programs`, { headers: statusHeaders, cache: "no-store" }),
     getLocations(accessToken, environment),
-    fetch(`${policyEndpoint}/payment_policy?marketplace_id=EBAY_US`, { headers, cache: "no-store" }),
-    fetch(`${policyEndpoint}/fulfillment_policy?marketplace_id=EBAY_US`, { headers, cache: "no-store" }),
-    fetch(`${policyEndpoint}/return_policy?marketplace_id=EBAY_US`, { headers, cache: "no-store" }),
   ]);
 
-  const responses = [paymentResponse, fulfillmentResponse, returnResponse];
-  if (responses.some((response) => !response.ok)) {
-    console.error("eBay seller policy retrieval failed:", {
-      environment,
-      statuses: responses.map((response) => response.status),
-    });
-    throw new Error("Could not retrieve eBay business policies. Confirm seller policy access and try again.");
+  if (privilegesResult.status === "fulfilled") {
+    try {
+      const privileges = await checkedJson<{ sellerRegistrationCompleted?: boolean }>(privilegesResult.value, "Could not verify eBay seller registration.");
+      readiness.sellerRegistrationCompleted = privileges.sellerRegistrationCompleted ?? null;
+      scopes.account = privilegesResult.value.ok;
+    } catch (error) {
+      readiness.errors.privileges = errorDetails(error);
+    }
+  } else readiness.errors.privileges = errorDetails(privilegesResult.reason);
+
+  if (programsResult.status === "fulfilled") {
+    try {
+      readiness.sellingPolicyManagement = hasProgram(await checkedJson<unknown>(programsResult.value, "Could not check Selling Policy Management enrollment."));
+      scopes.account = scopes.account || programsResult.value.ok;
+    } catch (error) {
+      readiness.errors.programs = errorDetails(error);
+    }
+  } else readiness.errors.programs = errorDetails(programsResult.reason);
+
+  if (locationsResult.status === "fulfilled") {
+    locations.push(...locationsResult.value);
+    scopes.inventory = true;
   }
-  const [paymentData, fulfillmentData, returnData] = await Promise.all(
-    responses.map((response) => response.json())
-  ) as [
-    { paymentPolicies?: Array<{ paymentPolicyId: string; name: string }> },
-    { fulfillmentPolicies?: Array<{ fulfillmentPolicyId: string; name: string }> },
-    { returnPolicies?: Array<{ returnPolicyId: string; name: string }> },
-  ];
+  else readiness.errors.locations = errorDetails(locationsResult.reason);
+
+  const policyKinds = ["payment", "fulfillment", "return"] as const;
+  const policyResponses = await Promise.allSettled(policyKinds.map((kind) =>
+    fetch(`${policyEndpoint}/${kind}_policy?marketplace_id=EBAY_US`, { headers: statusHeaders, cache: "no-store" })
+  ));
+  const policyData: Partial<Record<EbayPolicyKind, unknown>> = {};
+  for (const [index, kind] of policyKinds.entries()) {
+    const result = policyResponses[index];
+    if (result.status === "rejected") {
+      readiness.errors[kind] = errorDetails(result.reason);
+      continue;
+    }
+    try {
+      policyData[kind] = await checkedJson<unknown>(result.value, `Could not retrieve eBay ${kind} policies.`);
+      scopes.account = scopes.account || result.value.ok;
+      const property = kind === "fulfillment" ? "fulfillmentPolicies" : kind === "payment" ? "paymentPolicies" : "returnPolicies";
+      const entries = policyEntries(policyData[kind], property);
+      if (entries && entries.length === 0) readiness.missingPolicies.push(kind);
+    } catch (error) {
+      readiness.errors[kind] = errorDetails(error);
+    }
+  }
+
+  function policyEntries(value: unknown, property: string): unknown[] | undefined {
+    if (!value || typeof value !== "object" || !(property in value)) return undefined;
+    const entries = (value as Record<string, unknown>)[property];
+    return Array.isArray(entries) ? entries : undefined;
+  }
+
+  function policyList(kind: EbayPolicyKind, property: string, idField: string): EbaySellerPolicy[] {
+    return (policyEntries(policyData[kind], property) ?? []).flatMap((entry: unknown) => {
+      if (!entry || typeof entry !== "object") return [];
+      const record = entry as Record<string, unknown>;
+      const id = record[idField];
+      return typeof id === "string" ? [{ id, name: typeof record.name === "string" ? record.name : id }] : [];
+    });
+  }
 
   return {
-    locations: locationResponse,
+    locations,
     policies: {
-      payment: (paymentData.paymentPolicies ?? []).map(({ paymentPolicyId, name }) => ({ id: paymentPolicyId, name })),
-      fulfillment: (fulfillmentData.fulfillmentPolicies ?? []).map(({ fulfillmentPolicyId, name }) => ({ id: fulfillmentPolicyId, name })),
-      return: (returnData.returnPolicies ?? []).map(({ returnPolicyId, name }) => ({ id: returnPolicyId, name })),
+      payment: policyList("payment", "paymentPolicies", "paymentPolicyId"),
+      fulfillment: policyList("fulfillment", "fulfillmentPolicies", "fulfillmentPolicyId"),
+      return: policyList("return", "returnPolicies", "returnPolicyId"),
     },
+    readiness,
   };
 }

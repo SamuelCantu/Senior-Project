@@ -1,13 +1,18 @@
 import { createClient } from "@/lib/supabase/server";
+import { getEbayAccessToken } from "@/lib/ebay/getAccessToken";
+import { getProductionEbayAccessToken } from "@/lib/ebay/getProductionAccessToken";
 import {
+  EbaySellerSetupError,
   getEbaySellerSetupData,
   type EbayPolicyKind,
   type EbaySellerEnvironment,
 } from "@/lib/ebay/sellerSetup";
+import { getDomesticShippingServices } from "@/lib/ebay/sellerSetupMutations";
 
 export const runtime = "nodejs";
 
 type SavedSetup = Partial<Record<EbayPolicyKind | "merchantLocationKey", string>>;
+type SavedEnvironments = Partial<Record<EbaySellerEnvironment, SavedSetup>>;
 
 function parseEnvironment(value: unknown): EbaySellerEnvironment | null {
   return value === "PRODUCTION" || value === "SANDBOX" ? value : null;
@@ -19,23 +24,45 @@ async function getContext() {
   return error || !user ? null : { supabase, user };
 }
 
+function getSavedEnvironments(user: { user_metadata?: Record<string, unknown> }): SavedEnvironments {
+  const value = user.user_metadata?.ebay_seller_setup;
+  return value && typeof value === "object" && !Array.isArray(value) ? value as SavedEnvironments : {};
+}
+
+async function readJson(request: Request): Promise<unknown> {
+  try {
+    return await request.json();
+  } catch {
+    throw new Error("Invalid seller setup request.");
+  }
+}
+
 export async function GET(request: Request) {
   const context = await getContext();
   if (!context) return Response.json({ error: "You must be logged into ListNexus." }, { status: 401 });
-
   const environment = parseEnvironment(new URL(request.url).searchParams.get("environment"));
   if (!environment) return Response.json({ error: "Choose Production or Sandbox." }, { status: 400 });
 
   try {
+    const token = environment === "PRODUCTION"
+      ? await getProductionEbayAccessToken(context.user.id)
+      : await getEbayAccessToken(context.user.id);
     const data = await getEbaySellerSetupData(context.user.id, environment);
-    const saved = context.user.user_metadata?.ebay_seller_setup as
-      | Partial<Record<EbaySellerEnvironment, SavedSetup>> | undefined;
+    let shippingServices: Awaited<ReturnType<typeof getDomesticShippingServices>> = [];
+    let shippingServicesError: string | undefined;
+    try {
+      shippingServices = await getDomesticShippingServices(token, environment);
+    } catch (error) {
+      shippingServicesError = error instanceof Error ? error.message : "Could not load supported shipping services.";
+    }
     return Response.json({
       environment,
       marketplaceId: "EBAY_US",
       connected: true,
+      shippingServices,
+      shippingServicesError,
       ...data,
-      selected: saved?.[environment] ?? {},
+      selected: getSavedEnvironments(context.user)[environment] ?? {},
     }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     console.error("eBay seller setup load failed:", {
@@ -44,26 +71,30 @@ export async function GET(request: Request) {
     });
     return Response.json({
       error: error instanceof Error ? error.message : "Could not load eBay seller setup.",
-    }, { status: 502 });
+      category: error instanceof EbaySellerSetupError ? error.category : "api",
+      status: error instanceof EbaySellerSetupError ? error.status : 502,
+      reauthorize: error instanceof EbaySellerSetupError && error.category === "authorization",
+    }, { status: error instanceof EbaySellerSetupError ? error.status : 502 });
   }
 }
 
 export async function PUT(request: Request) {
   const context = await getContext();
   if (!context) return Response.json({ error: "You must be logged into ListNexus." }, { status: 401 });
-
   let body: { environment?: unknown; selected?: unknown };
   try {
-    body = await request.json();
-  } catch {
-    return Response.json({ error: "Invalid seller setup request." }, { status: 400 });
+    const value: unknown = await readJson(request);
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid seller setup request.");
+    body = value as { environment?: unknown; selected?: unknown };
+  } catch (error) {
+    return Response.json({ error: error instanceof Error ? error.message : "Invalid seller setup request." }, { status: 400 });
   }
 
   const environment = parseEnvironment(body.environment);
-  if (!environment || !body.selected || typeof body.selected !== "object" || Array.isArray(body.selected)) {
-    return Response.json({ error: "Choose an environment and seller defaults." }, { status: 400 });
+  if (!environment) return Response.json({ error: "Choose Production or Sandbox." }, { status: 400 });
+  if (!body.selected || typeof body.selected !== "object" || Array.isArray(body.selected)) {
+    return Response.json({ error: "Choose seller defaults." }, { status: 400 });
   }
-
   const selected = body.selected as SavedSetup;
   const policyKinds: EbayPolicyKind[] = ["payment", "fulfillment", "return"];
   const allowedFields = ["merchantLocationKey", ...policyKinds];
@@ -73,26 +104,21 @@ export async function PUT(request: Request) {
 
   try {
     const available = await getEbaySellerSetupData(context.user.id, environment);
-    if (selected.merchantLocationKey && !available.locations.some(
-      (location) => location.merchantLocationKey === selected.merchantLocationKey
-    )) {
+    if (selected.merchantLocationKey && !available.locations.some((location) => location.merchantLocationKey === selected.merchantLocationKey)) {
       return Response.json({ error: "The selected inventory location is not enabled on this eBay account. Refresh the list and choose an available location." }, { status: 400 });
     }
-
     for (const kind of policyKinds) {
       const selectedId = selected[kind];
       if (selectedId && !available.policies[kind].some((policy) => policy.id === selectedId)) {
         return Response.json({ error: `The selected ${kind} policy is no longer available on this eBay account. Refresh the list and choose an available policy.` }, { status: 400 });
       }
     }
-
-    const current = context.user.user_metadata?.ebay_seller_setup as
-      | Partial<Record<EbaySellerEnvironment, SavedSetup>> | undefined;
-    const { data, error } = await context.supabase.auth.updateUser({
+    const current = getSavedEnvironments(context.user);
+    const saved = await context.supabase.auth.updateUser({
       data: { ebay_seller_setup: { ...current, [environment]: selected } },
     });
-    if (error || !data.user) {
-      console.error("Could not save eBay seller setup:", error?.message ?? "No user returned from update");
+    if (saved.error || !saved.data.user) {
+      console.error("Could not save eBay seller setup:", saved.error?.message ?? "No user returned from update");
       return Response.json({ error: "Could not save your eBay seller defaults. Please try again." }, { status: 500 });
     }
     return Response.json({ success: true, selected });
@@ -101,8 +127,13 @@ export async function PUT(request: Request) {
       environment,
       message: error instanceof Error ? error.message : "Unknown error",
     });
-    return Response.json({
-      error: error instanceof Error ? error.message : "Could not validate seller defaults.",
-    }, { status: 502 });
+    return Response.json({ error: error instanceof Error ? error.message : "Could not validate seller defaults." }, { status: 502 });
   }
+}
+
+export async function POST() {
+  const context = await getContext();
+  if (!context) return Response.json({ error: "You must be logged into ListNexus." }, { status: 401 });
+
+  return Response.json({ error: "eBay policy and inventory-location creation is temporarily disabled in Sandbox and Production. Existing seller diagnostics and configuration selection remain available." }, { status: 403 });
 }

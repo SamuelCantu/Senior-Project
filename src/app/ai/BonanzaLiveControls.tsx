@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 type PrepareData = {
   success: boolean;
@@ -18,7 +18,7 @@ type SyncPreview = {
   pending?: { orderId: string; itemId: string; quantity: number }[];
 };
 
-export default function BonanzaLiveControls({ draftId }: { draftId: string }) {
+export default function BonanzaLiveControls({ draftId, onPublishActionChange }: { draftId: string; onPublishActionChange: (action: (() => void) | null) => void }) {
   const [preview, setPreview] = useState<PrepareData | null>(null);
   const [shippingType, setShippingType] = useState<"Calculated" | "Fixed" | "Free">("Calculated");
   const [pounds, setPounds] = useState("");
@@ -56,7 +56,7 @@ export default function BonanzaLiveControls({ draftId }: { draftId: string }) {
     }
   }
 
-  async function publish() {
+  const publish = useCallback(async () => {
     if (!preview || confirmation !== "PUBLISH") return;
     if (!window.confirm(
       `REAL BONANZA SALE LISTING\n\n${preview.preview.title}\n` +
@@ -90,7 +90,14 @@ export default function BonanzaLiveControls({ draftId }: { draftId: string }) {
     } finally {
       setPublishing(false);
     }
-  }
+  }, [confirmation, draftId, preview, shippingCost, shippingType, pounds, ounces, handlingDays]);
+
+  useEffect(() => {
+    onPublishActionChange(preview && confirmation === "PUBLISH" && !publishing
+      ? () => { void publish(); }
+      : null);
+    return () => onPublishActionChange(null);
+  }, [confirmation, onPublishActionChange, preview, publish, publishing]);
 
   async function sync(mode: "preview" | "apply") {
     if (mode === "apply" && !syncConfirmed) return;
@@ -178,10 +185,7 @@ export default function BonanzaLiveControls({ draftId }: { draftId: string }) {
             <input className="mt-1 w-full rounded-lg border p-2" value={confirmation}
               onChange={(e) => setConfirmation(e.target.value)} autoComplete="off" />
           </label>
-          <button type="button" disabled={confirmation !== "PUBLISH" || publishing}
-            onClick={publish} className="rounded-lg bg-red-700 px-4 py-2 font-semibold text-white disabled:opacity-50">
-            {publishing ? "Contacting live Bonanza..." : "Publish this real Bonanza item"}
-          </button>
+          <p className="text-sm text-gray-600">Select Bonanza above and use the shared marketplace publishing button after completing this confirmation.</p>
         </div>
       )}
       {publishedMessage && <p className="rounded-lg bg-green-50 p-3 text-green-800">{publishedMessage}</p>}

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { createClient } from "@/lib/supabase/client";
@@ -223,6 +223,9 @@ export default function GenerateListingPage() {
     publishingEbay,
     setPublishingEbay,
   ] = useState(false);
+  const [selectedMarketplaces, setSelectedMarketplaces] = useState({ ebay: true, bonanza: false });
+  const [bonanzaPublishAction, setBonanzaPublishAction] = useState<(() => void) | null>(null);
+  const [ebayPublishError, setEbayPublishError] = useState("");
 
   const [
     ebayPublishedListing,
@@ -239,15 +242,6 @@ export default function GenerateListingPage() {
   const [selectedEbayPolicies, setSelectedEbayPolicies] = useState({ payment: "", fulfillment: "", return: "" });
   const [ebaySellerSetupError, setEbaySellerSetupError] = useState("");
   const [loadingEbayLocations, setLoadingEbayLocations] = useState(false);
-  const [creatingEbayLocation, setCreatingEbayLocation] = useState(false);
-  const [ebayShippingOrigin, setEbayShippingOrigin] = useState({
-    name: "",
-    addressLine1: "",
-    city: "",
-    stateOrProvince: "",
-    postalCode: "",
-    country: "",
-  });
 
   /*
    * =====================================================
@@ -262,6 +256,9 @@ export default function GenerateListingPage() {
     );
   }, [products, selectedProductId]);
   const quantityInput = quantityOverride ?? selectedProduct?.quantity.toString() ?? "";
+  const updateBonanzaPublishAction = useCallback((action: (() => void) | null) => {
+    setBonanzaPublishAction(() => action);
+  }, []);
 
   /*
    * =====================================================
@@ -1727,6 +1724,7 @@ export default function GenerateListingPage() {
 
     setPublishingEbay(true);
 
+    setEbayPublishError("");
     setError("");
     setMessage("");
 
@@ -1812,11 +1810,11 @@ export default function GenerateListingPage() {
       if (
         publishError instanceof Error
       ) {
-        setError(
+        setEbayPublishError(
           publishError.message
         );
       } else {
-        setError(
+        setEbayPublishError(
           "Something went wrong while publishing to eBay Production."
         );
       }
@@ -1824,31 +1822,6 @@ export default function GenerateListingPage() {
       setPublishingEbay(
         false
       );
-    }
-  }
-
-  async function handleCreateEbayLocation() {
-    setCreatingEbayLocation(true);
-    setError("");
-    setMessage("");
-    try {
-      const response = await fetch("/api/ebay/production/setup-location", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(ebayShippingOrigin),
-      });
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || "Could not create the eBay inventory location.");
-      }
-      const location = data.location as EbayProductionLocation;
-      setEbayProductionLocations((existing) => [...existing, location]);
-      setSelectedEbayLocationKey(location.merchantLocationKey);
-      setMessage("eBay Production inventory location created. Review the listing and publish when ready.");
-    } catch (locationError) {
-      setError(locationError instanceof Error ? locationError.message : "Could not create the eBay inventory location.");
-    } finally {
-      setCreatingEbayLocation(false);
     }
   }
 
@@ -2648,23 +2621,40 @@ export default function GenerateListingPage() {
                       </div>
                     </div>
 
-                    {/* BONANZA PREVIEW: local only, never publishes */}
-                    <BonanzaPreview
-                      draft={result}
-                      product={selectedProduct}
-                      images={selectedImages}
-                    />
-
-                    {/* BONANZA PREPARATION: read-only API check */}
-                    <BonanzaPreparation
-                      key={result.id}
-                      draftId={result.id}
-                    />
-
-                    <BonanzaLiveControls
-                      key={`live-${result.id}`}
-                      draftId={result.id}
-                    />
+                    <section className="space-y-4 rounded-lg border p-4 dark:border-gray-700">
+                      <h3 className="text-lg font-semibold">Marketplace publishing</h3>
+                      <p className="text-sm text-gray-600 dark:text-gray-400">Select one or both marketplaces. Complete each marketplace&apos;s preparation and review before using the shared publish action. Results are reported independently.</p>
+                      <div className="flex flex-wrap gap-6">
+                        <label className="flex items-center gap-2"><input type="checkbox" checked={selectedMarketplaces.ebay} onChange={(event) => setSelectedMarketplaces((current) => ({ ...current, ebay: event.target.checked }))} />eBay Production</label>
+                        <label className="flex items-center gap-2"><input type="checkbox" checked={selectedMarketplaces.bonanza} onChange={(event) => setSelectedMarketplaces((current) => ({ ...current, bonanza: event.target.checked }))} />Bonanza</label>
+                      </div>
+                      <div className="grid gap-4">
+                        <BonanzaPreview draft={result} product={selectedProduct} images={selectedImages} />
+                        <BonanzaPreparation key={result.id} draftId={result.id} />
+                        <BonanzaLiveControls key={`live-${result.id}`} draftId={result.id} onPublishActionChange={updateBonanzaPublishAction} />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (selectedMarketplaces.ebay) void handlePublishToEbay();
+                          if (selectedMarketplaces.bonanza) bonanzaPublishAction?.();
+                        }}
+                        disabled={
+                          (!selectedMarketplaces.ebay && !selectedMarketplaces.bonanza) ||
+                          publishingEbay ||
+                          (selectedMarketplaces.ebay && (
+                            !result || result.status !== "APPROVED" || !ebayPreparation ||
+                            !ebayPublishValidation.ready || !selectedEbayLocationKey ||
+                            !selectedEbayPolicies.payment || !selectedEbayPolicies.fulfillment ||
+                            !selectedEbayPolicies.return || ebayProductionLocations.length === 0
+                          )) ||
+                          (selectedMarketplaces.bonanza && !bonanzaPublishAction)
+                        }
+                        className="w-full rounded-lg bg-red-700 px-6 py-3 font-semibold text-white hover:bg-red-800 disabled:cursor-not-allowed disabled:bg-gray-400"
+                      >
+                        {publishingEbay ? "Publishing to selected marketplaces..." : `Publish to ${selectedMarketplaces.ebay && selectedMarketplaces.bonanza ? "eBay Production and Bonanza" : selectedMarketplaces.ebay ? "eBay Production" : selectedMarketplaces.bonanza ? "Bonanza" : "selected marketplaces"}`}
+                      </button>
+                    </section>
 
                     {/* PREPARE */}
 
@@ -3177,31 +3167,8 @@ export default function GenerateListingPage() {
                                 </select>
                               </div>
                             ) : (
-                              <div className="space-y-3 rounded-lg border border-yellow-300 bg-yellow-50 p-4 dark:border-yellow-800 dark:bg-yellow-950">
-                                <p className="text-sm text-yellow-900 dark:text-yellow-200">
-                                  No enabled eBay Production location was found. Enter the seller&apos;s actual shipping origin to create one. No address will be inferred.
-                                </p>
-                                {(["name", "addressLine1", "city", "stateOrProvince", "postalCode", "country"] as const).map((field) => (
-                                  <input
-                                    key={field}
-                                    type="text"
-                                    value={ebayShippingOrigin[field]}
-                                    onChange={(event) => setEbayShippingOrigin((origin) => ({ ...origin, [field]: event.target.value }))}
-                                    disabled={creatingEbayLocation || publishingEbay}
-                                    required
-                                    aria-label={field}
-                                    placeholder={{ name: "Location name", addressLine1: "Street address", city: "City", stateOrProvince: "State or region", postalCode: "Postal code", country: "Country code (for example, US)" }[field]}
-                                    className="w-full rounded-lg border px-3 py-2"
-                                  />
-                                ))}
-                                <button
-                                  type="button"
-                                  onClick={handleCreateEbayLocation}
-                                  disabled={creatingEbayLocation || publishingEbay || Object.values(ebayShippingOrigin).some((value) => !value.trim())}
-                                  className="rounded-lg bg-gray-900 px-4 py-2 font-semibold text-white disabled:bg-gray-400"
-                                >
-                                  {creatingEbayLocation ? "Creating location..." : "Create eBay inventory location"}
-                                </button>
+                              <div className="rounded-lg border border-yellow-300 bg-yellow-50 p-4 text-sm text-yellow-900 dark:border-yellow-800 dark:bg-yellow-950 dark:text-yellow-200">
+                                No enabled eBay Production location was found. Create a shipping origin in eBay Seller Hub, then refresh seller setup in Settings.
                               </div>
                             )}
                             {(["fulfillment", "payment", "return"] as const).map((kind) => {
@@ -3220,7 +3187,7 @@ export default function GenerateListingPage() {
                                     <option value="">Select a policy</option>
                                     {policies.map((policy) => <option key={policy.id} value={policy.id}>{policy.name}</option>)}
                                   </select>
-                                  {policies.length === 0 && <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">No policy found. <a href="/settings" className="font-semibold underline">Open Seller Setup</a> for details.</p>}
+                                  {policies.length === 0 && <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">No policy found. <Link href="/settings" className="font-semibold underline">Open Seller Setup</Link> for details.</p>}
                                 </div>
                               );
                             })}
@@ -3275,25 +3242,9 @@ export default function GenerateListingPage() {
                               </p>
                             </div>
 
-                            <button
-                              type="button"
-                              onClick={
-                                handlePublishToEbay
-                              }
-                              disabled={
-                                publishingEbay ||
-                                preparingEbay ||
-                                loadingEbayLocations ||
-                                ebayProductionLocations.length === 0 ||
-                                !selectedEbayLocationKey ||
-                                !ebayPublishValidation.ready
-                              }
-                              className="w-full rounded-lg bg-blue-600 px-6 py-3 font-semibold text-white hover:bg-blue-700 disabled:bg-gray-400"
-                            >
-                              {publishingEbay
-                                ? "Publishing to eBay Production..."
-                                : "Publish to eBay Production"}
-                            </button>
+                            {ebayPublishError && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-200">eBay publishing failed: {ebayPublishError}</p>}
+
+                            <p className="text-sm text-gray-700 dark:text-gray-300">Use the shared marketplace publishing button above after selecting eBay and completing this checklist.</p>
                           </div>
                         ) : (
                           /* PUBLISHED SUCCESS */

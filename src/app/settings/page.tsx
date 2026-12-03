@@ -49,6 +49,7 @@ type SellerPolicyKind = "payment" | "fulfillment" | "return";
 type SellerPolicy = { id: string; name: string };
 type SellerLocation = { merchantLocationKey: string; name: string };
 type SellerSetupSelection = Partial<Record<SellerPolicyKind | "merchantLocationKey", string>>;
+type SellerShippingService = { carrierCode: string; serviceCode: string; description: string };
 type SellerSetupResponse = {
   environment: SellerEnvironment;
   marketplaceId: string;
@@ -56,6 +57,14 @@ type SellerSetupResponse = {
   locations: SellerLocation[];
   policies: Record<SellerPolicyKind, SellerPolicy[]>;
   selected: SellerSetupSelection;
+  shippingServices: SellerShippingService[];
+  readiness: {
+    scopes: { account: boolean; inventory: boolean };
+    sellerRegistrationCompleted: boolean | null;
+    sellingPolicyManagement: boolean | null;
+    errors: Record<string, { category: "authorization" | "api"; status: number; message: string } | undefined>;
+    missingPolicies: SellerPolicyKind[];
+  };
 };
 
 export default function SettingsPage() {
@@ -96,6 +105,7 @@ export default function SettingsPage() {
   const [noProductionMappings, setNoProductionMappings] = useState(false);
   const [sellerEnvironment, setSellerEnvironment] = useState<SellerEnvironment>("PRODUCTION");
   const [sellerSetupResponse, setSellerSetupResponse] = useState<SellerSetupResponse | null>(null);
+  const [sellerSetupApiError, setSellerSetupApiError] = useState<{ error?: string; category?: "authorization" | "api"; status?: number; reauthorize?: boolean } | null>(null);
   const sellerSetup = ebayConnected ? sellerSetupResponse : null;
   const [sellerSelection, setSellerSelection] = useState<SellerSetupSelection>({});
   const [sellerSetupLoading, setSellerSetupLoading] = useState(false);
@@ -129,7 +139,12 @@ export default function SettingsPage() {
     try {
       const response = await fetch(`/api/ebay/seller-setup?environment=${environment}`, { cache: "no-store" });
       const payload = await response.json() as SellerSetupResponse & { error?: string };
-      if (!response.ok) throw new Error(payload.error || "Could not load eBay seller setup.");
+      if (!response.ok) {
+        const failure = payload as Partial<SellerSetupResponse> & { error?: string; category?: "authorization" | "api"; status?: number; reauthorize?: boolean };
+        setSellerSetupApiError(failure);
+        throw new Error(payload.error || "Could not load eBay seller setup.");
+      }
+      setSellerSetupApiError(null);
       setSellerSetupResponse(payload);
       setSellerSelection(payload.selected ?? {});
     } catch (error) {
@@ -163,6 +178,7 @@ export default function SettingsPage() {
     } finally {
       setSellerSetupSaving(false);
     }
+
   }
 
   const sellerChecklist = [
@@ -533,7 +549,7 @@ export default function SettingsPage() {
                 <div>
                   <h3 className="font-semibold">eBay Seller Setup</h3>
                   <p className="mt-1 text-sm text-gray-600 dark:text-gray-400">
-                    Choose existing eBay policies and an enabled ship-from location. These defaults are used for publishing only; they do not create or change anything on eBay.
+                    Select and save existing policies and an enabled ship-from location. Creating new policies or inventory locations is not currently available here; use Seller Hub, then refresh these lists.
                   </p>
                 </div>
                 <button
@@ -579,9 +595,27 @@ export default function SettingsPage() {
               )}
               {sellerSetupLoading && <p className="mt-4 text-sm text-gray-600 dark:text-gray-400">Loading eBay locations and business policies...</p>}
               {sellerSetupError && <p role="alert" className="mt-4 text-sm text-red-600 dark:text-red-400">{sellerSetupError}</p>}
+              {!sellerSetup && sellerSetupApiError?.reauthorize && <p className="mt-2 text-sm text-amber-700 dark:text-amber-300">eBay denied access (HTTP {sellerSetupApiError.status ?? "?"}). Reconnect eBay Production to grant the requested sell.account and sell.inventory permissions.</p>}
 
               {sellerSetup && (
                 <>
+                  <div className="mt-4 rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">
+                    <h4 className="font-semibold">eBay policy and location creation is paused</h4>
+                    <p className="mt-1">Creation is disabled in Sandbox and Production until the reviewed migration and Sandbox validation are complete. Existing policies and locations can still be selected and saved below.</p>
+                  </div>
+                  <div className="mt-4 rounded-lg border p-4 dark:border-gray-700">
+                    <h4 className="font-semibold">Account readiness</h4>
+                    <ul className="mt-2 space-y-1 text-sm">
+                      <li>{sellerSetup.readiness.sellerRegistrationCompleted === true ? "✓" : sellerSetup.readiness.sellerRegistrationCompleted === false ? "○" : "?"} Seller registration: {sellerSetup.readiness.sellerRegistrationCompleted === true ? "complete" : sellerSetup.readiness.sellerRegistrationCompleted === false ? "required in Seller Hub" : "could not verify"}</li>
+                      <li>{sellerSetup.readiness.sellingPolicyManagement === true ? "✓" : sellerSetup.readiness.sellingPolicyManagement === false ? "○" : "?"} Selling Policy Management: {sellerSetup.readiness.sellingPolicyManagement === true ? "enrolled" : sellerSetup.readiness.sellingPolicyManagement === false ? "not enrolled" : "could not verify"}</li>
+                      <li>{sellerSetup.readiness.scopes.account ? "✓" : "○"} sell.account access: {sellerSetup.readiness.scopes.account ? "at least one account call succeeded; see individual results below" : "unverified"}</li>
+                      <li>{sellerSetup.readiness.scopes.inventory ? "✓" : "○"} sell.inventory access: {sellerSetup.readiness.scopes.inventory ? "location API call succeeded" : "unverified"}</li>
+                    </ul>
+                    {sellerSetup.readiness.missingPolicies.map((kind) => <p key={kind} className="mt-2 text-sm text-amber-700 dark:text-amber-300">No {kind} policies exist on this eBay account. This is different from an authorization failure; create one in eBay Seller Hub.</p>)}
+                    {Object.entries(sellerSetup.readiness.errors).map(([operation, details]) => details && <p key={operation} role="status" className="mt-2 text-sm text-amber-700 dark:text-amber-300">{operation}: {details.category === "authorization" ? `eBay authorization failed (HTTP ${details.status}); reconnect eBay to request the required permissions.` : `eBay API error (HTTP ${details.status}): ${details.message}`}</p>)}
+                    {sellerSetup.readiness.sellerRegistrationCompleted === false && <a href="https://www.ebay.com/sh/ovw" target="_blank" rel="noopener noreferrer" className="mt-2 inline-block text-sm font-medium text-blue-600 hover:underline dark:text-blue-400">Complete seller registration in eBay Seller Hub</a>}
+                    {Object.values(sellerSetup.readiness.errors).some((details) => details?.category === "authorization") && <p className="mt-2 text-sm text-amber-700 dark:text-amber-300">Some eBay access is unauthorized. Disconnect/reconnect eBay to request the required account and inventory permissions.</p>}
+                  </div>
                   <div className="mt-4 space-y-4">
                     <div>
                       <label htmlFor="seller-location" className="mb-1 block text-sm font-medium">Ship-from inventory location</label>
@@ -596,7 +630,7 @@ export default function SettingsPage() {
                           <option key={location.merchantLocationKey} value={location.merchantLocationKey}>{location.name}</option>
                         ))}
                       </select>
-                      {sellerSetup.locations.length === 0 && <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">No enabled location is available. Add the real shipping origin in eBay Seller Hub, then refresh.</p>}
+                      {sellerSetup.locations.length === 0 && <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">No enabled location is available. Create a shipping origin in eBay Seller Hub, then refresh the list.</p>}
                     </div>
 
                     {(["fulfillment", "payment", "return"] as const).map((kind) => {
@@ -613,7 +647,7 @@ export default function SettingsPage() {
                             <option value="">Select a policy</option>
                             {sellerSetup.policies[kind].map((policy) => <option key={policy.id} value={policy.id}>{policy.name}</option>)}
                           </select>
-                          {sellerSetup.policies[kind].length === 0 && <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">No {kind} policy was found. Create it in eBay Seller Hub, then refresh.</p>}
+                          {sellerSetup.policies[kind].length === 0 && <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">No {kind} policy was found. Create one in eBay Seller Hub, then refresh the list.</p>}
                         </div>
                       );
                     })}
